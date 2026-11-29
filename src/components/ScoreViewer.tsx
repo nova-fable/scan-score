@@ -13,6 +13,10 @@ export interface ViewerCallbacks {
   onPlayerState?: (playing: boolean) => void;
   onPosition?: (currentTimeMs: number, endTimeMs: number) => void;
   onFinished?: () => void;
+  /// 修正模式:点击音符头(需要 core.includeNoteBounds)
+  onNoteMouseDown?: (note: model.Note) => void;
+  /// 修正模式:点击休止/空拍(音符点击会先触发 beat 再触发 note,休止只有 beat)
+  onBeatMouseDown?: (beat: model.Beat) => void;
 }
 
 interface Props {
@@ -80,6 +84,9 @@ export default function ScoreViewer({ data, night = false, loopActive = false, f
     settings.player.enablePlayer = true;
     settings.core.fontDirectory = FONT_DIRECTORY;
     settings.player.soundFont = SOUNDFONT_URL;
+    // 音符级命中数据:音符纠错编辑靠它把点击定位到具体 Note(noteMouseDown 事件的前提)。
+    // 全量构建 note bounds 有少量渲染开销,换编辑能力值得。
+    settings.core.includeNoteBounds = true;
     // 拍点光标默认是平滑追帧；减动效偏好下改成逐拍跳（alphaTab 没有这个开关，得自己接）
     settings.player.enableAnimatedBeatCursor = !window.matchMedia(
       "(prefers-reduced-motion: reduce)",
@@ -115,6 +122,12 @@ export default function ScoreViewer({ data, night = false, loopActive = false, f
     });
     api.playerFinished.on(() => {
       cbRef.current?.onFinished?.();
+    });
+    api.noteMouseDown.on((note) => {
+      cbRef.current?.onNoteMouseDown?.(note);
+    });
+    api.beatMouseDown.on((beat) => {
+      cbRef.current?.onBeatMouseDown?.(beat);
     });
 
     readyRef.current?.(api);

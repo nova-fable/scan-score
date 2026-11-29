@@ -31,8 +31,8 @@ function staffCount(part: Element): number {
   return n > 0 ? n : 1;
 }
 
-/// 逐小节的 divisions（`<attributes>` 里没写就沿用上一小节）
-function divisionsTimeline(part: Element): number[] {
+/// 逐小节的 divisions（`<attributes>` 里没写就沿用上一小节）——编辑器写 <duration> 时也用它
+export function divisionsTimeline(part: Element): number[] {
   const out: number[] = [];
   let current = 1;
   for (const measure of CHILD(part, "measure")) {
@@ -287,6 +287,31 @@ function ensureTempo(doc: Document, root: Element): boolean {
     }
   }
   return false;
+}
+
+/// 资产字节 → 解析并归一化后的 Document（multi-part 合并 + 速度兜底）。
+/// 不是纯文本 MusicXML（mxl/gp/alphaTex）或解析失败返回 null。
+/// 音符纠错编辑器靠它拿到可改写的 DOM；加载链路走 normalizeScoreData。
+export function parseScoreDocument(data: Uint8Array): Document | null {
+  const head = new TextDecoder().decode(data.subarray(0, 64)).trimStart();
+  if (!head.startsWith("<?xml") && !head.startsWith("<score-partwise")) return null;
+
+  const text = new TextDecoder().decode(data);
+  if (!text.includes("<score-partwise")) return null;
+
+  let doc: Document;
+  try {
+    doc = new DOMParser().parseFromString(text, "application/xml");
+  } catch {
+    return null;
+  }
+  if (doc.getElementsByTagName("parsererror").length > 0) return null;
+  const root = doc.documentElement;
+  if (!root || root.localName !== "score-partwise") return null;
+
+  mergeParts(doc, root);
+  ensureTempo(doc, root);
+  return doc;
 }
 
 /// 资产字节 → 归一化后的字节；不需要改动时返回 null（调用方回落到原始数据）

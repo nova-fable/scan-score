@@ -46,6 +46,15 @@
 - **音色要取"承载音乐"那条 part 的 `<midi-instrument>`**：Audiveris 常把第一个 part 标成 Voice Oohs（`midi-program` 54），沿用第一条会让整首曲子用人声合唱发声（实测用户反馈"音色有点奇怪"）。判断哪条是主体必须在**合并前**数音符——合并会把后续 part 的音符搬进首 part（本例 P1 从 32 个实音符变成 915），合并后再数就永远选中第一条
 - 改合并逻辑时先量数据再改代码：`score.xml` 的 part/谱表/每小节音符数用 ElementTree 数一遍，再和 alphaTab 载入后的 `score.tracks[i].staves[j].bars[k]` 音符数对齐——两边对不上就是转换写错了（踩过：改写 `<staves>` 之后再读 `staffCount(首 part)`，偏移量被重复累加，音符全跑到第 4、5 行谱表）
 
+## 音符纠错编辑（score-edit.ts，v0.6）
+
+- **模型↔XML 映射没有捷径**：alphaTab 的 MusicXML importer 不在模型上留任何溯源（`Note.id` 是自己的全局 id），也没有 MusicXML 导出器——改完写回 `score.xml` 只能自建映射。实测最稳的做法不是逐行复刻 importer（游标/displayEnd 过渡链 + consolidate 补位太脆弱，55 小节曲子能挂 11 个小节），而是**匹配和映射把两侧的"占位 beat"全部过滤掉**：模型侧 `isEmpty === true`（importer 的 gap 占位、consolidate 给全空 voice 补的都算），走查侧只产出真实 beat（非 `<chord/>` 的 `<note>` 开新 beat、`<chord/>` 并入最后的真实 beat、grace 也是 beat），然后按内容对候选 voice 做全等比对（beat 数/grace/每拍音符数；**rest 的模型 notes 是 0，但 noteEls 存着 XML `<note>` 元素恒为 1**，别拿它比）。对不上就禁编辑该小节，宁少勿错
+- **alphaTab 模型的音高/时值约定（实测核对过）**：`Note.tone` 0=C…11=B；`Note.octave` = MusicXML octave **+ 1**（`realValue = octave*12 + tone`，MIDI C4=60）；`Duration` 枚举值是"分母"式（1=全音符、4=四分音符），ticks = 1920/值，四分音符 480 tick；非 tuplet 的 beat `tupletDenominator = -1`（不是 1，判三连音要用 `> 1`）
+- **importer 给每个普通 beat 都设 `overrideDisplayDuration`**，`_calculateDuration()` 里它优先于 duration/dots——改时值只改 `beat.duration/dots` 谱面宽度不变，必须同步改 `overrideDisplayDuration`（ticks）
+- **同一 AlphaTabApi 实例连续多次 `load()` 会坏**：第 3 次加载同一份字节，个别小节的和弦音符会被解析丢（模型出现无音符的 beat）——坑在 api 的跨 load 状态，与内容无关（对照：全新实例解析 100% 正常）。生产里保存后用 `key={...loadKey}` 整体重挂 ScoreViewer（destroy + 新实例）就是对的；写探针/测试时**每次 load 都要开新 api**
+- dry-run 验证法（保留这个方法论）：临时探针页 + CORS 静态服务把 `~/Library/Application Support/.../scores/<id>/score.xml` 喂给浏览器，走生产同款链路（parseScoreDocument + normalizeScoreData ?? 原字节）加载后 buildEditContext 全谱比对，再真实执行改音高/改时值/转休止/删除 → 序列化 → 全新 api 重载复验 → 全部撤销 → 再复验。5 份真实 OMR 产物 211/211 小节通过后才放开 UI
+- 已知限制（有意为之）：tie/slur 跨音符联动不处理（改 tie 音符两端会失配）；`render()` 不重新生成 MIDI，编辑后的播放要等保存重载；GP 谱无导出器不可编辑，`.atx` 继续走 alphaTex 校对编辑器
+
 ## Audiveris（OMR）
 
 - CLI 实测（5.11.0）：`Audiveris -batch -export -output <dir> <input.png|pdf>`，位置参数即可；每张图一个 book，**PDF 自带多 sheet**

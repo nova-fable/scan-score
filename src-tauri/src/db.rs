@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::model::{
     AbSegment, DailyPractice, Job, Playlist, PlaylistItem, PracticeState, PracticeStatRow, Score,
-    ScoreQuery,
+    ScoreQuery, TempoRow, TempoStatRow,
 };
 
 /// 线程安全的数据库连接包装
@@ -35,7 +35,9 @@ impl Db {
                 page_count    INTEGER NOT NULL DEFAULT 0,
                 error_message TEXT,
                 created_at    TEXT NOT NULL,
-                updated_at    TEXT NOT NULL
+                updated_at    TEXT NOT NULL,
+                reference_url TEXT,
+                has_edits     INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_scores_status ON scores(status);
             CREATE TABLE IF NOT EXISTS jobs (
@@ -63,6 +65,7 @@ impl Db {
                 scale        REAL NOT NULL DEFAULT 1.0,
                 ab_start     INTEGER,
                 ab_end       INTEGER,
+                target_bpm   INTEGER,
                 updated_at   TEXT NOT NULL
             );
             "#,
@@ -84,6 +87,13 @@ impl Db {
         if !Self::column_exists(conn, "scores", "tags_json")? {
             conn.execute_batch("ALTER TABLE scores ADD COLUMN tags_json TEXT;")?;
         }
+        // 增量迁移:参考链接列 + 音符纠错标记列
+        if !Self::column_exists(conn, "scores", "reference_url")? {
+            conn.execute_batch("ALTER TABLE scores ADD COLUMN reference_url TEXT;")?;
+        }
+        if !Self::column_exists(conn, "scores", "has_edits")? {
+            conn.execute_batch("ALTER TABLE scores ADD COLUMN has_edits INTEGER NOT NULL DEFAULT 0;")?;
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS ab_segments (
@@ -92,15 +102,18 @@ impl Db {
                 name       TEXT NOT NULL,
                 start_tick INTEGER NOT NULL,
                 end_tick   INTEGER NOT NULL,
+                target_bpm INTEGER,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_ab_segments_score ON ab_segments(score_id);
             CREATE TABLE IF NOT EXISTS practice_log (
-                id        TEXT PRIMARY KEY,
-                score_id  TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
-                played_at TEXT NOT NULL,
-                seconds   INTEGER NOT NULL
+                id         TEXT PRIMARY KEY,
+                score_id   TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
+                played_at  TEXT NOT NULL,
+                seconds    INTEGER NOT NULL,
+                bpm        INTEGER,
+                segment_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_practice_log_score ON practice_log(score_id);
             CREATE INDEX IF NOT EXISTS idx_practice_log_time ON practice_log(played_at);
@@ -119,6 +132,19 @@ impl Db {
             );
             "#,
         )?;
+        // 增量迁移：速度练习闭环（老库无痛加列，新建表已含这些列时跳过）
+        if !Self::column_exists(conn, "practice_state", "target_bpm")? {
+            conn.execute_batch("ALTER TABLE practice_state ADD COLUMN target_bpm INTEGER;")?;
+        }
+        if !Self::column_exists(conn, "ab_segments", "target_bpm")? {
+            conn.execute_batch("ALTER TABLE ab_segments ADD COLUMN target_bpm INTEGER;")?;
+        }
+        if !Self::column_exists(conn, "practice_log", "bpm")? {
+            conn.execute_batch(
+                "ALTER TABLE practice_log ADD COLUMN bpm INTEGER;
+                 ALTER TABLE practice_log ADD COLUMN segment_id TEXT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -160,6 +186,8 @@ fn row_to_score(row: &Row) -> rusqlite::Result<Score> {
         page_count: row.get("page_count")?,
         error_message: row.get("error_message")?,
         tags,
+        reference_url: row.get("reference_url")?,
+        has_edits: row.get::<_, Option<i64>>("has_edits").ok().flatten().unwrap_or(0) != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -191,8 +219,8 @@ impl Db {
         conn.execute(
             "INSERT INTO scores (id, title, composer, instrument, source_type, status,
                  original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                 created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 reference_url, has_edits, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 score.id,
                 score.title,
@@ -207,6 +235,8 @@ impl Db {
                 tags_json,
                 score.page_count,
                 score.error_message,
+                score.reference_url,
+                score.has_edits as i64,
                 score.created_at,
                 score.updated_at,
             ],
@@ -219,7 +249,7 @@ impl Db {
         let mut sql = String::from(
             "SELECT id, title, composer, instrument, source_type, status,
                     original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                    created_at, updated_at
+                    reference_url, has_edits, created_at, updated_at
              FROM scores WHERE 1=1",
         );
         let mut binds: Vec<String> = Vec::new();
@@ -253,7 +283,7 @@ impl Db {
         conn.query_row(
             "SELECT id, title, composer, instrument, source_type, status,
                     original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                    created_at, updated_at
+                    reference_url, has_edits, created_at, updated_at
              FROM scores WHERE id = ?1",
             params![id],
             row_to_score,
@@ -267,12 +297,13 @@ impl Db {
         title: &str,
         composer: Option<&str>,
         instrument: &str,
+        reference_url: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
         let conn = self.0.lock().unwrap();
         conn.execute(
             "UPDATE scores SET title = ?2, composer = ?3, instrument = ?4,
-                    updated_at = ?5 WHERE id = ?1",
-            params![id, title, composer, instrument, now()],
+                    reference_url = ?5, updated_at = ?6 WHERE id = ?1",
+            params![id, title, composer, instrument, reference_url, now()],
         )?;
         Ok(())
     }
@@ -292,6 +323,16 @@ impl Db {
         Ok(())
     }
 
+    /// 音符纠错编辑落盘后置位（重新识别会覆盖手改的 score.xml，弹确认时要提示）
+    pub fn set_score_has_edits(&self, id: &str, has_edits: bool) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE scores SET has_edits = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, has_edits as i64, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn update_score_recognition(
         &self,
         id: &str,
@@ -301,10 +342,10 @@ impl Db {
         composer: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
         let conn = self.0.lock().unwrap();
-        // 识别成功：更新识别产物路径与解析出的元数据
+        // 识别成功：更新识别产物路径与解析出的元数据；手改的 score.xml 被覆盖，纠正标记清零
         conn.execute(
             "UPDATE scores SET musicxml_path = ?2, instrument = ?3, status = 'ready',
-                    error_message = NULL, updated_at = ?4
+                    error_message = NULL, has_edits = 0, updated_at = ?4
              WHERE id = ?1",
             params![id, musicxml_path, instrument, now()],
         )?;
@@ -443,7 +484,7 @@ impl Db {
     pub fn list_ab_segments(&self, score_id: &str) -> Result<Vec<AbSegment>, rusqlite::Error> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, score_id, name, start_tick, end_tick FROM ab_segments
+            "SELECT id, score_id, name, start_tick, end_tick, target_bpm FROM ab_segments
              WHERE score_id = ?1 ORDER BY start_tick",
         )?;
         let rows = stmt.query_map(params![score_id], |row| {
@@ -453,6 +494,7 @@ impl Db {
                 name: row.get(2)?,
                 start_tick: row.get(3)?,
                 end_tick: row.get(4)?,
+                target_bpm: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -461,9 +503,27 @@ impl Db {
     pub fn insert_ab_segment(&self, seg: &AbSegment) -> Result<(), rusqlite::Error> {
         let conn = self.0.lock().unwrap();
         conn.execute(
-            "INSERT INTO ab_segments (id, score_id, name, start_tick, end_tick, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![seg.id, seg.score_id, seg.name, seg.start_tick, seg.end_tick, now(), now()],
+            "INSERT INTO ab_segments (id, score_id, name, start_tick, end_tick, target_bpm, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                seg.id,
+                seg.score_id,
+                seg.name,
+                seg.start_tick,
+                seg.end_tick,
+                seg.target_bpm,
+                now(),
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_ab_segment_target(&self, id: &str, bpm: Option<i64>) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE ab_segments SET target_bpm = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, bpm, now()],
         )?;
         Ok(())
     }
@@ -476,13 +536,72 @@ impl Db {
 
     // ---- 练习统计 ----
 
-    pub fn add_practice_log(&self, score_id: &str, seconds: i64) -> Result<(), rusqlite::Error> {
+    pub fn add_practice_log(
+        &self,
+        score_id: &str,
+        seconds: i64,
+        bpm: Option<i64>,
+        segment_id: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
         let conn = self.0.lock().unwrap();
         conn.execute(
-            "INSERT INTO practice_log (id, score_id, played_at, seconds) VALUES (?1, ?2, ?3, ?4)",
-            params![uuid::Uuid::new_v4().to_string(), score_id, now(), seconds.max(0)],
+            "INSERT INTO practice_log (id, score_id, played_at, seconds, bpm, segment_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                score_id,
+                now(),
+                seconds.max(0),
+                bpm,
+                segment_id
+            ],
         )?;
         Ok(())
+    }
+
+    /// 带 BPM 的练习记录（速度爬梯数据源；bpm 为空的历史行不返回）
+    pub fn practice_tempo(
+        &self,
+        score_id: &str,
+        days: i64,
+    ) -> Result<Vec<TempoRow>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT played_at, bpm, seconds, segment_id FROM practice_log
+             WHERE score_id = ?1 AND bpm IS NOT NULL AND date(played_at) >= date('now', ?2)
+             ORDER BY played_at",
+        )?;
+        let rows = stmt.query_map(params![score_id, format!("-{days} days")], |row| {
+            Ok(TempoRow {
+                played_at: row.get(0)?,
+                bpm: row.get(1)?,
+                seconds: row.get(2)?,
+                segment_id: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 速度爬梯汇总：每曲最快 BPM + 目标（目标在 practice_state，没练过目标行的曲子 JOIN 不出来则为空）
+    pub fn list_tempo_stats(&self) -> Result<Vec<TempoStatRow>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.score_id, s.title, MAX(p.bpm), ps.target_bpm
+             FROM practice_log p
+             JOIN scores s ON s.id = p.score_id
+             LEFT JOIN practice_state ps ON ps.score_id = p.score_id
+             WHERE p.bpm IS NOT NULL
+             GROUP BY p.score_id ORDER BY MAX(p.bpm) DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TempoStatRow {
+                score_id: row.get(0)?,
+                title: row.get(1)?,
+                max_bpm: row.get(2)?,
+                target_bpm: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn list_practice_stats(&self) -> Result<Vec<PracticeStatRow>, rusqlite::Error> {
@@ -584,7 +703,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT pi.id AS item_id, pi.position, s.id, s.title, s.composer, s.instrument,
                     s.source_type, s.status, s.original_path, s.musicxml_path, s.cover_path,
-                    s.pages_json, s.tags_json, s.page_count, s.error_message, s.created_at, s.updated_at
+                    s.pages_json, s.tags_json, s.page_count, s.error_message,
+                    s.reference_url, s.has_edits, s.created_at, s.updated_at
              FROM playlist_items pi JOIN scores s ON s.id = pi.score_id
              WHERE pi.playlist_id = ?1 ORDER BY pi.position",
         )?;
@@ -608,7 +728,7 @@ impl Db {
         let conn = self.0.lock().unwrap();
         conn.query_row(
             "SELECT speed, volume, loop_enabled, layout, scale, ab_start, ab_end,
-                    metronome_enabled, metronome_volume, count_in_enabled
+                    metronome_enabled, metronome_volume, count_in_enabled, target_bpm
              FROM practice_state WHERE score_id = ?1",
             params![score_id],
             |row| {
@@ -623,6 +743,7 @@ impl Db {
                     metronome_enabled: row.get::<_, i64>(7)? != 0,
                     metronome_volume: row.get(8)?,
                     count_in_enabled: row.get::<_, i64>(9)? != 0,
+                    target_bpm: row.get(10)?,
                 })
             },
         )
@@ -638,13 +759,13 @@ impl Db {
         conn.execute(
             "INSERT INTO practice_state
                 (score_id, speed, volume, loop_enabled, layout, scale, ab_start, ab_end,
-                 metronome_enabled, metronome_volume, count_in_enabled, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 metronome_enabled, metronome_volume, count_in_enabled, target_bpm, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(score_id) DO UPDATE SET
                 speed = ?2, volume = ?3, loop_enabled = ?4, layout = ?5,
                 scale = ?6, ab_start = ?7, ab_end = ?8,
                 metronome_enabled = ?9, metronome_volume = ?10, count_in_enabled = ?11,
-                updated_at = ?12",
+                target_bpm = ?12, updated_at = ?13",
             params![
                 score_id,
                 p.speed,
@@ -657,6 +778,7 @@ impl Db {
                 p.metronome_enabled as i64,
                 p.metronome_volume,
                 p.count_in_enabled as i64,
+                p.target_bpm,
                 now()
             ],
         )?;
@@ -701,6 +823,8 @@ mod tests {
             source_type: "pdf".into(),
             status: status.into(),
             tags: Vec::new(),
+            reference_url: None,
+            has_edits: false,
             original_path: None,
             musicxml_path: None,
             cover_path: None,
@@ -775,5 +899,79 @@ mod tests {
 
         db.set_setting("engine_path", "/tmp/x").unwrap();
         assert_eq!(db.get_setting("engine_path").unwrap().unwrap(), "/tmp/x");
+    }
+
+    #[test]
+    fn test_reference_url_and_has_edits() {
+        let db = test_db("meta");
+        db.insert_score(&score("s1", "Test", "ready")).unwrap();
+        db.update_score_meta("s1", "Test", None, "piano", Some("https://example.com/v")).unwrap();
+        let got = db.get_score("s1").unwrap().unwrap();
+        assert_eq!(got.reference_url.as_deref(), Some("https://example.com/v"));
+        assert!(!got.has_edits);
+
+        // 保存纠错置位，重新识别清零
+        db.set_score_has_edits("s1", true).unwrap();
+        let got = db.get_score("s1").unwrap().unwrap();
+        assert!(got.has_edits);
+        db.update_score_recognition("s1", "/tmp/score.xml", "piano", None, None).unwrap();
+        let got = db.get_score("s1").unwrap().unwrap();
+        assert!(!got.has_edits);
+    }
+
+    #[test]
+    fn test_tempo_log_and_targets() {
+        let db = test_db("tempo");
+        db.insert_score(&score("s1", "Test", "ready")).unwrap();
+
+        // 带 BPM + 分段的日志；不带的老式调用也要能写
+        db.add_practice_log("s1", 30, Some(72), None).unwrap();
+        db.add_practice_log("s1", 25, Some(84), Some("seg1")).unwrap();
+        db.add_practice_log("s1", 10, None, None).unwrap();
+        let tempo = db.practice_tempo("s1", 7).unwrap();
+        assert_eq!(tempo.len(), 2, "bpm 为空的历史行不返回");
+        assert_eq!(tempo[0].bpm, 72);
+        assert_eq!(tempo[1].segment_id.as_deref(), Some("seg1"));
+
+        // 汇总：max bpm + practice_state 里的目标
+        db.set_practice_state(
+            "s1",
+            &PracticeState {
+                speed: 1.0,
+                volume: 1.0,
+                loop_enabled: false,
+                layout: "page".into(),
+                scale: 1.0,
+                ab_start: None,
+                ab_end: None,
+                metronome_enabled: false,
+                metronome_volume: 1.5,
+                count_in_enabled: false,
+                target_bpm: Some(92),
+            },
+        )
+        .unwrap();
+        let stats = db.list_tempo_stats().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].max_bpm, 84);
+        assert_eq!(stats[0].target_bpm, Some(92));
+
+        // 目标速度读回
+        let ps = db.get_practice_state("s1").unwrap().unwrap();
+        assert_eq!(ps.target_bpm, Some(92));
+
+        // 分段目标
+        let seg = AbSegment {
+            id: "seg1".into(),
+            score_id: "s1".into(),
+            name: "副歌".into(),
+            start_tick: 0,
+            end_tick: 1920,
+            target_bpm: None,
+        };
+        db.insert_ab_segment(&seg).unwrap();
+        db.set_ab_segment_target("seg1", Some(88)).unwrap();
+        let segs = db.list_ab_segments("s1").unwrap();
+        assert_eq!(segs[0].target_bpm, Some(88));
     }
 }

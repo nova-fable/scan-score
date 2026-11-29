@@ -34,6 +34,10 @@ interface Props {
   /// alphaTab 量程 0.0-3.0
   initialMetronomeVolume?: number;
   initialCountIn?: boolean;
+  /// 曲子基准速度（BPM）——速度面板据此显示当前有效 BPM、目标速度爬梯
+  baseTempo?: number;
+  /// 已保存的目标速度（BPM；null = 未设置）
+  initialTargetBpm?: number | null;
   /// 练习状态变化上报（父级防抖落库）
   onPractice?: (p: {
     speed?: number;
@@ -43,7 +47,10 @@ interface Props {
     metronomeEnabled?: boolean;
     metronomeVolume?: number;
     countInEnabled?: boolean;
+    targetBpm?: number | null;
   }) => void;
+  /// 当前生效的已保存循环段落变化上报（练习日志按分段归因）
+  onActiveSegmentChange?: (segmentId: string | null) => void;
 }
 
 function fmtTime(ms: number) {
@@ -72,7 +79,10 @@ export default function PlayerBar({
   initialMetronome,
   initialMetronomeVolume,
   initialCountIn,
+  baseTempo,
+  initialTargetBpm,
   onPractice,
+  onActiveSegmentChange,
 }: Props) {
   const [speed, setSpeed] = useState(initialSpeed ?? 1);
   const [loop, setLoop] = useState(initialLoop ?? false);
@@ -114,6 +124,30 @@ export default function PlayerBar({
     queryKey: ["abSegments", scoreId],
     queryFn: () => tauriApi.list_ab_segments(scoreId),
   });
+  // 速度爬梯:本曲带 BPM 的练习记录(分段弹层显示每段最快速度;全量爬梯在统计页)
+  const tempoLog = useQuery({
+    queryKey: ["tempo", scoreId],
+    queryFn: () => tauriApi.practice_tempo(scoreId, 365),
+  });
+  const maxBpmBySegment = new Map<string, number>();
+  for (const r of tempoLog.data ?? []) {
+    if (!r.segmentId) continue;
+    const cur = maxBpmBySegment.get(r.segmentId);
+    if (cur === undefined || r.bpm > cur) maxBpmBySegment.set(r.segmentId, r.bpm);
+  }
+  // 目标速度:本地编辑 + 经 onPractice 落库(PracticeState.targetBpm)
+  const [targetBpm, setTargetBpm] = useState<number | null>(initialTargetBpm ?? null);
+  const [targetInput, setTargetInput] = useState(
+    initialTargetBpm != null ? String(initialTargetBpm) : "",
+  );
+  const currentBpm =
+    baseTempo && baseTempo > 0 ? Math.round(baseTempo * (speed || 1)) : null;
+  // 当前生效的已保存段落（练习日志按此归因）；手动标 A-B 不属于任何段落
+  const [activeSegId, setActiveSegId] = useState<string | null>(null);
+  useEffect(() => {
+    onActiveSegmentChange?.(activeSegId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSegId]);
   const barOfTick = (t: number) => {
     let n = 1;
     for (const b of bars) {
@@ -138,18 +172,20 @@ export default function PlayerBar({
     player.playbackRange = { startTick: lo, endTick: hi };
     player.isLooping = true;
     setLoop(true);
+    setActiveSegId(seg.id);
     onPractice?.({ ab: { startTick: lo, endTick: hi }, loopEnabled: true });
   };
   const saveSegment = async () => {
     if (!abActive || loopA == null || loopB == null) return;
     const name = segName.trim() || `段落 ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`;
-    await tauriApi.save_ab_segment(
+    const saved = await tauriApi.save_ab_segment(
       scoreId,
       name,
       Math.min(loopA, loopB),
       Math.max(loopA, loopB),
     );
     setSegName("");
+    setActiveSegId(saved.id);
     queryClient.invalidateQueries({ queryKey: ["abSegments", scoreId] });
   };
 
@@ -291,6 +327,7 @@ export default function PlayerBar({
     const b = which === "b" ? tick : loopB;
     if (which === "a") setLoopA(tick);
     else setLoopB(tick);
+    setActiveSegId(null);
     if (a !== null && b !== null) {
       api.player!.playbackRange = { startTick: Math.min(a, b), endTick: Math.max(a, b) };
       api.player!.isLooping = true;
@@ -305,6 +342,7 @@ export default function PlayerBar({
     api.player!.playbackRange = null;
     api.player!.isLooping = false;
     setLoop(false);
+    setActiveSegId(null);
     onPractice?.({ ab: null, loopEnabled: false });
   };
 
@@ -448,31 +486,72 @@ export default function PlayerBar({
                   {t("框好 A-B 后,在这里命名保存成循环段落。")}
                 </div>
               )}
-              <ul className="mt-2 max-h-44 overflow-y-auto">
-                {(segments.data ?? []).map((seg) => (
-                  <li key={seg.id} className="group/row flex items-center gap-1">
-                    <button
-                      onClick={() => applySegment(seg)}
-                      className="flex min-w-0 flex-1 items-baseline justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-paper-dim"
-                    >
-                      <span className="truncate text-xs font-semibold text-bind">{seg.name}</span>
-                      <span className="shrink-0 text-[10px] tabular-nums text-bind/50">
-                        {segmentLabel(seg)}
-                      </span>
-                    </button>
-                    <button
-                      onClick={async () => {
-                        await tauriApi.delete_ab_segment(seg.id);
-                        queryClient.invalidateQueries({ queryKey: ["abSegments", scoreId] });
-                      }}
-                      aria-label={t("删除段落 {t}", { t: seg.name })}
-                      className="shrink-0 p-1 text-bind/30 opacity-0 transition group-hover/row:opacity-100 hover:text-spot-fail"
-                      title={t("删除段落")}
-                    >
-                      <IconClose size={10} />
-                    </button>
-                  </li>
-                ))}
+              <ul className="mt-2 max-h-52 overflow-y-auto">
+                {(segments.data ?? []).map((seg) => {
+                  const segMax = maxBpmBySegment.get(seg.id);
+                  return (
+                    <li key={seg.id} className="group/row">
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => applySegment(seg)}
+                          className="flex min-w-0 flex-1 items-baseline justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-paper-dim"
+                        >
+                          <span className="truncate text-xs font-semibold text-bind">
+                            {seg.name}
+                          </span>
+                          <span className="shrink-0 text-[10px] tabular-nums text-bind/50">
+                            {segmentLabel(seg)}
+                          </span>
+                        </button>
+                        <button
+                          onClick={async () => {
+                            await tauriApi.delete_ab_segment(seg.id);
+                            if (activeSegId === seg.id) setActiveSegId(null);
+                            queryClient.invalidateQueries({ queryKey: ["abSegments", scoreId] });
+                          }}
+                          aria-label={t("删除段落 {t}", { t: seg.name })}
+                          className="shrink-0 p-1 text-bind/30 opacity-0 transition group-hover/row:opacity-100 hover:text-spot-fail"
+                          title={t("删除段落")}
+                        >
+                          <IconClose size={10} />
+                        </button>
+                      </div>
+                      {/* 速度爬梯:该段已录到的最快 BPM + 目标(编辑后立即落库) */}
+                      <div className="mb-1 flex items-center gap-2 pl-2 text-[10px] text-bind/50">
+                        <span className="tabular-nums">
+                          {t("最快 {n} BPM", { n: segMax != null ? String(segMax) : "–" })}
+                        </span>
+                        {segMax != null && seg.targetBpm != null && segMax >= seg.targetBpm && (
+                          <span aria-hidden>🎯</span>
+                        )}
+                        <label className="ml-auto flex items-center gap-1">
+                          {t("目标")}
+                          <input
+                            type="number"
+                            min={20}
+                            max={300}
+                            defaultValue={seg.targetBpm != null ? String(seg.targetBpm) : ""}
+                            onBlur={(e) => {
+                              const raw = e.target.value.trim();
+                              const v = raw === "" ? null : Math.round(Number(raw));
+                              if (!Number.isFinite(v as number) && v !== null) return;
+                              if (v !== null && (v < 20 || v > 300)) return;
+                              if (v !== seg.targetBpm) {
+                                tauriApi.set_segment_target(seg.id, v).then(() =>
+                                  queryClient.invalidateQueries({
+                                    queryKey: ["abSegments", scoreId],
+                                  }),
+                                );
+                              }
+                            }}
+                            aria-label={t("分段目标速度（BPM）")}
+                            className="w-11 rounded border border-hair bg-paper-bright px-1 py-0.5 text-right text-[10px] tabular-nums text-bind outline-none focus:border-ink"
+                          />
+                        </label>
+                      </div>
+                    </li>
+                  );
+                })}
                 {segments.data && segments.data.length === 0 && (
                   <li className="px-2 py-1 text-[11px] text-bind/45">{t("还没有保存的段落。")}</li>
                 )}
@@ -846,6 +925,45 @@ export default function PlayerBar({
                 </button>
               ))}
             </div>
+            {baseTempo != null && baseTempo > 0 && (
+              <>
+                <div className="mt-2 flex items-center justify-between gap-3 whitespace-nowrap text-xs text-bind/60">
+                  <span>
+                    {t("当前")} ≈{" "}
+                    <b className="tabular-nums text-bind">{currentBpm}</b> BPM
+                  </span>
+                  <label className="flex items-center gap-1">
+                    {t("目标")}
+                    <input
+                      type="number"
+                      min={20}
+                      max={300}
+                      value={targetInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setTargetInput(raw);
+                        const v: number | null = raw === "" ? null : Math.round(Number(raw));
+                        const valid = v === null || (Number.isFinite(v) && v >= 20 && v <= 300);
+                        if (valid) {
+                          setTargetBpm(v);
+                          onPractice?.({ targetBpm: v });
+                        }
+                      }}
+                      placeholder={t("未设置")}
+                      aria-label={t("目标速度（BPM）")}
+                      className="w-14 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-0.5 text-right text-xs tabular-nums text-bind outline-none placeholder:text-bind/30 focus:border-ink"
+                    />
+                  </label>
+                </div>
+                {targetBpm != null && currentBpm != null && (
+                  <div className="mt-1 whitespace-nowrap text-[11px] text-bind/55">
+                    {currentBpm >= targetBpm
+                      ? t("已到目标速度 🎯")
+                      : t("距目标还差 {n} BPM", { n: String(targetBpm - currentBpm) })}
+                  </div>
+                )}
+              </>
+            )}
           </div>
         </div>
       </div>

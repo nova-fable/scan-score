@@ -15,6 +15,10 @@ export interface Score {
   pages: string[];
   /// 自定义标签
   tags: string[];
+  /// 原曲参考链接（YouTube/B站等）
+  referenceUrl: string | null;
+  /// 音符纠错编辑已保存过（重新识别会覆盖手改）
+  hasEdits: boolean;
   pageCount: number;
   errorMessage: string | null;
   createdAt: string;
@@ -83,6 +87,8 @@ export interface PracticeState {
   /// alphaTab 量程 0.0-3.0
   metronomeVolume: number;
   countInEnabled: boolean;
+  /// 目标速度（BPM，练习爬梯的终点；null = 未设置）
+  targetBpm: number | null;
 }
 
 /// A-B 循环段落(命名保存,一键切换)
@@ -92,6 +98,8 @@ export interface AbSegment {
   name: string;
   startTick: number;
   endTick: number;
+  /// 该分段的目标速度（BPM；null = 未设置）
+  targetBpm: number | null;
 }
 
 /// 练习统计:每曲合计
@@ -108,6 +116,23 @@ export interface PracticeStatRow {
 export interface DailyPractice {
   day: string;
   seconds: number;
+}
+
+/// 速度练习记录:一条带 BPM 的练习日志
+export interface TempoRow {
+  playedAt: string;
+  bpm: number;
+  seconds: number;
+  /// 练的是哪个已保存分段（整曲练习为 null）
+  segmentId: string | null;
+}
+
+/// 速度爬梯汇总:每曲已录到的最快 BPM + 目标
+export interface TempoStatRow {
+  scoreId: string;
+  title: string;
+  maxBpm: number;
+  targetBpm: number | null;
 }
 
 /// 歌单
@@ -135,8 +160,20 @@ export const api = {
   listScores: (query?: ScoreQuery) =>
     invoke<Score[]>("list_scores", { query: query ?? null }),
   getScore: (id: string) => invoke<Score | null>("get_score", { id }),
-  updateScore: (id: string, title: string, composer?: string, instrument?: string) =>
-    invoke<Score>("update_score", { id, title, composer: composer ?? null, instrument: instrument ?? null }),
+  updateScore: (
+    id: string,
+    title: string,
+    composer?: string,
+    instrument?: string,
+    referenceUrl?: string,
+  ) =>
+    invoke<Score>("update_score", {
+      id,
+      title,
+      composer: composer ?? null,
+      instrument: instrument ?? null,
+      referenceUrl: referenceUrl ?? null,
+    }),
   deleteScore: (id: string) => invoke<void>("delete_score", { id }),
   openScoreAsset: (path: string) => invoke<void>("open_score_asset", { path }),
   exportPrintHtml: (scoreId: string, title: string, html: string) =>
@@ -153,6 +190,8 @@ export const api = {
   readJobLog: (jobId: string) => invoke<string | null>("read_job_log", { jobId }),
   saveAlphaTex: (scoreId: string, content: string) =>
     invoke<Score>("save_alpha_tex", { scoreId, content }),
+  saveScoreXml: (scoreId: string, content: string) =>
+    invoke<Score>("save_score_xml", { scoreId, content }),
   pickBackupTarget: () => invoke<string | null>("pick_backup_target"),
   pickBackupSource: () => invoke<string | null>("pick_backup_source"),
   exportBackup: (target: string) => invoke<void>("export_backup", { target }),
@@ -181,10 +220,20 @@ export const api = {
   save_ab_segment: (scoreId: string, name: string, startTick: number, endTick: number) =>
     invoke<AbSegment>("save_ab_segment", { scoreId, name, startTick, endTick }),
   delete_ab_segment: (id: string) => invoke<void>("delete_ab_segment", { id }),
-  add_practice_time: (scoreId: string, seconds: number) =>
-    invoke<void>("add_practice_time", { scoreId, seconds }),
+  add_practice_time: (scoreId: string, seconds: number, bpm?: number, segmentId?: string) =>
+    invoke<void>("add_practice_time", {
+      scoreId,
+      seconds,
+      bpm: bpm ?? null,
+      segmentId: segmentId ?? null,
+    }),
   list_practice_stats: () => invoke<PracticeStatRow[]>("list_practice_stats"),
   practice_daily: (days: number) => invoke<DailyPractice[]>("practice_daily", { days }),
+  practice_tempo: (scoreId: string, days: number) =>
+    invoke<TempoRow[]>("practice_tempo", { scoreId, days }),
+  list_tempo_stats: () => invoke<TempoStatRow[]>("list_tempo_stats"),
+  set_segment_target: (id: string, bpm: number | null) =>
+    invoke<void>("set_segment_target", { id, bpm }),
   pickSavePath: (fileName: string, ext: string) =>
     invoke<string | null>("pick_save_path", { fileName, ext }),
   writeExportBytes: (path: string, bytes: Uint8Array) =>

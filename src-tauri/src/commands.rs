@@ -10,7 +10,7 @@ use crate::db::now;
 use crate::import::{concat_images, natural_cmp};
 use crate::model::{
     AbSegment, DailyPractice, Job, OmrProgressEvent, Playlist, PlaylistItem, PracticeState,
-    PracticeStatRow, Score, ScoreQuery, Setting,
+    PracticeStatRow, Score, ScoreQuery, Setting, TempoRow, TempoStatRow,
 };
 use crate::omr::{self, AppState};
 use crate::{mxl, pdf};
@@ -207,6 +207,8 @@ fn import_merged_impl(state: &AppState, paths: Vec<String>) -> Result<Score, Str
         page_count: pages.len() as i64,
         error_message: None,
         tags: Vec::new(),
+        reference_url: None,
+        has_edits: false,
         created_at: now(),
         updated_at: now(),
     };
@@ -383,6 +385,7 @@ pub fn save_ab_segment(
         name: name.trim().to_string(),
         start_tick,
         end_tick,
+        target_bpm: None,
     };
     state.db.insert_ab_segment(&seg).map_err(err)?;
     Ok(seg)
@@ -396,8 +399,17 @@ pub fn delete_ab_segment(id: String, state: Ctx) -> Result<(), String> {
 // ---- 练习统计 ----
 
 #[tauri::command]
-pub fn add_practice_time(score_id: String, seconds: i64, state: Ctx) -> Result<(), String> {
-    state.db.add_practice_log(&score_id, seconds).map_err(err)
+pub fn add_practice_time(
+    score_id: String,
+    seconds: i64,
+    bpm: Option<i64>,
+    segment_id: Option<String>,
+    state: Ctx,
+) -> Result<(), String> {
+    state
+        .db
+        .add_practice_log(&score_id, seconds, bpm, segment_id.as_deref())
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -408,6 +420,23 @@ pub fn list_practice_stats(state: Ctx) -> Result<Vec<PracticeStatRow>, String> {
 #[tauri::command]
 pub fn practice_daily(days: i64, state: Ctx) -> Result<Vec<DailyPractice>, String> {
     state.db.practice_daily(days).map_err(err)
+}
+
+// ---- 速度练习闭环 ----
+
+#[tauri::command]
+pub fn practice_tempo(score_id: String, days: i64, state: Ctx) -> Result<Vec<TempoRow>, String> {
+    state.db.practice_tempo(&score_id, days).map_err(err)
+}
+
+#[tauri::command]
+pub fn list_tempo_stats(state: Ctx) -> Result<Vec<TempoStatRow>, String> {
+    state.db.list_tempo_stats().map_err(err)
+}
+
+#[tauri::command]
+pub fn set_segment_target(id: String, bpm: Option<i64>, state: Ctx) -> Result<(), String> {
+    state.db.set_ab_segment_target(&id, bpm).map_err(err)
 }
 
 // ---- 歌单 ----
@@ -553,6 +582,8 @@ fn import_files_impl(state: &AppState, paths: Vec<String>) -> Result<ImportResul
             cover_path,
             pages: Vec::new(),
             tags: Vec::new(),
+            reference_url: None,
+            has_edits: false,
             page_count,
             error_message: None,
             created_at: now(),
@@ -588,12 +619,13 @@ pub fn update_score(
     title: String,
     composer: Option<String>,
     instrument: Option<String>,
+    reference_url: Option<String>,
     state: Ctx,
 ) -> Result<Score, String> {
     let instrument = instrument.unwrap_or_else(|| "other".into());
     state
         .db
-        .update_score_meta(&id, &title, composer.as_deref(), &instrument)
+        .update_score_meta(&id, &title, composer.as_deref(), &instrument, reference_url.as_deref())
         .map_err(err)?;
     state.db.get_score(&id).map_err(err)?.ok_or_else(|| "条目不存在".into())
 }
@@ -881,6 +913,31 @@ pub fn save_alpha_tex(score_id: String, content: String, state: Ctx) -> Result<S
         return Err("内容不是合法的 alphaTex（应以 \\ 开头）".into());
     }
     std::fs::write(&atx, &content).map_err(err)?;
+    state
+        .db
+        .get_score(&score_id)
+        .map_err(err)?
+        .ok_or_else(|| "条目不存在".into())
+}
+
+/// 保存音符纠错编辑后的 MusicXML（写回 OMR/导入落盘的 score.xml，置 has_edits 供重新识别时警告覆盖）
+#[tauri::command]
+pub fn save_score_xml(score_id: String, content: String, state: Ctx) -> Result<Score, String> {
+    let score = state
+        .db
+        .get_score(&score_id)
+        .map_err(err)?
+        .ok_or_else(|| "条目不存在".to_string())?;
+    let xml_path = score
+        .musicxml_path
+        .filter(|p| p.to_lowercase().ends_with(".xml"))
+        .ok_or_else(|| "该曲谱没有可写回的 MusicXML 文件".to_string())?;
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("<?xml") && !trimmed.starts_with("<score-partwise") {
+        return Err("内容不是合法的 MusicXML（应以 <?xml 或 <score-partwise 开头）".into());
+    }
+    std::fs::write(&xml_path, &content).map_err(err)?;
+    state.db.set_score_has_edits(&score_id, true).map_err(err)?;
     state
         .db
         .get_score(&score_id)

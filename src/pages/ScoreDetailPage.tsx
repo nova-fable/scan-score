@@ -4,6 +4,24 @@ import { AlphaTabApi, LayoutMode, midi, model } from "@coderline/alphatab";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, readAssetBytes, type PracticeState, type Score } from "../lib/tauri";
 import { analyzeSheetLayout, type SheetSystem } from "../lib/sheet-layout";
+import { parseScoreDocument } from "../lib/musicxml";
+import {
+  buildEditContext,
+  durationChoices,
+  opDeleteNote,
+  opSetDuration,
+  opShiftPitch,
+  opToggleRest,
+  pitchName,
+  readPitch,
+  refreshScore,
+  resolveNote,
+  resolveRestBeat,
+  validateAndSerialize,
+  type EditContext,
+  type JournalEntry,
+  type NoteTarget,
+} from "../lib/score-edit";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
@@ -84,7 +102,20 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
 
   // 元数据编辑
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState({ title: "", composer: "", instrument: "other", tags: "" });
+  const [draft, setDraft] = useState({
+    title: "",
+    composer: "",
+    instrument: "other",
+    tags: "",
+    referenceUrl: "",
+  });
+
+  // 参考链接规范化：没写协议时补 https://，空串归一为 null
+  const normalizeReferenceUrl = (raw: string): string | null => {
+    const v = raw.trim();
+    if (!v) return null;
+    return /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : `https://${v}`;
+  };
 
   const score = useQuery({
     queryKey: ["score", scoreId],
@@ -129,6 +160,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         metronomeEnabled: false,
         metronomeVolume: 1.5,
         countInEnabled: false,
+        targetBpm: null,
       };
       const draft = practiceDraftRef.current;
       const next: PracticeState = {
@@ -142,6 +174,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         metronomeEnabled: draft.metronomeEnabled ?? base.metronomeEnabled,
         metronomeVolume: draft.metronomeVolume ?? base.metronomeVolume,
         countInEnabled: draft.countInEnabled ?? base.countInEnabled,
+        targetBpm: draft.targetBpm ?? base.targetBpm,
       };
       practiceDraftRef.current = {};
       practiceRef.current = next;
@@ -182,6 +215,176 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const [confirmingRerecognize, setConfirmingRerecognize] = useState(false);
   const [confirmDiscardAtx, setConfirmDiscardAtx] = useState(false);
 
+  // ---- 音符纠错编辑 ----
+  // 编辑仅在 musicxmlPath 是 .xml 时可用(OMR/MusicXML 导入);.atx 走 alphaTex 校对编辑器,
+  // GP 谱没有可写回的源文件。DOM(score-edit 的 ctx.doc)与 alphaTab 模型同步改,
+  // journal 记 undo;保存前全谱重校验,不过不落盘。
+  const [noteEditOn, setNoteEditOn] = useState(false);
+  const [noteEditCtx, setNoteEditCtx] = useState<EditContext | null>(null);
+  const [noteTarget, setNoteTarget] = useState<NoteTarget | null>(null);
+  const noteJournalRef = useRef<JournalEntry[]>([]);
+  const [noteJournalCount, setNoteJournalCount] = useState(0);
+  const [confirmDiscardNoteEdits, setConfirmDiscardNoteEdits] = useState(false);
+  const [savingNoteEdits, setSavingNoteEdits] = useState(false);
+  const undoNoteEditRef = useRef<() => void>(() => {});
+
+  const canNoteEdit = isPlayable && !!s?.musicxmlPath?.toLowerCase().endsWith(".xml");
+
+  const rebuildNoteCtx = () => {
+    if (!noteEditCtx) return null;
+    const next = buildEditContext(noteEditCtx.doc, noteEditCtx.score);
+    setNoteEditCtx(next);
+    return next;
+  };
+
+  const enterNoteEdit = () => {
+    const a = atApiRef.current;
+    if (!asset.data || !scoreModelRef.current || !a) return;
+    const doc = parseScoreDocument(asset.data);
+    if (!doc) {
+      showToast({ message: t("无法解析 MusicXML,不能进入修正模式") }, 6000);
+      return;
+    }
+    const ctx = buildEditContext(doc, scoreModelRef.current);
+    const bad = ctx.measures.filter((m) => !m.valid).length;
+    noteJournalRef.current = [];
+    setNoteJournalCount(0);
+    setNoteEditCtx(ctx);
+    setNoteTarget(null);
+    setNoteEditOn(true);
+    showToast(
+      {
+        message: bad
+          ? t("修正模式:{n} 个小节结构复杂,不可编辑,其余小节点击音符即可修正", { n: String(bad) })
+          : t("修正模式:点击谱面上的音符进行修改"),
+      },
+      6000,
+    );
+  };
+
+  const closeNoteEdit = () => {
+    setNoteEditOn(false);
+    setNoteEditCtx(null);
+    setNoteTarget(null);
+    noteJournalRef.current = [];
+    setNoteJournalCount(0);
+  };
+
+  const tryExitNoteEdit = () => {
+    if (noteJournalRef.current.length > 0) setConfirmDiscardNoteEdits(true);
+    else closeNoteEdit();
+  };
+
+  const applyNoteOp = (entry: JournalEntry | null, failMsg: string) => {
+    if (!entry) {
+      showToast({ message: failMsg }, 6000);
+      return;
+    }
+    noteJournalRef.current.push(entry);
+    setNoteJournalCount(noteJournalRef.current.length);
+    setNoteTarget(null); // 映射已在 op 内同步,收起浮层避免引用过期
+    rebuildNoteCtx();
+  };
+
+  const shiftPitch = (semitones: number, octaves: number) => {
+    if (!noteEditCtx || !noteTarget || !atApi) return;
+    applyNoteOp(
+      opShiftPitch(noteEditCtx, noteTarget, semitones, octaves, atApi),
+      t("这个音符不能改音高"),
+    );
+  };
+  const setDuration = (duration: model.Duration) => {
+    if (!noteEditCtx || !noteTarget || !atApi) return;
+    // 附点在当前拍点上切换(0↔1);三连音等复杂节奏不支持改时值
+    const dots = noteTarget.beat.modelBeat?.dots === 1 ? 0 : 1;
+    applyNoteOp(
+      opSetDuration(noteEditCtx, noteTarget, duration, dots, atApi),
+      t("这个音符不能改时值(三连音/装饰音暂不支持)"),
+    );
+  };
+  const deleteNote = () => {
+    if (!noteEditCtx || !noteTarget || !atApi) return;
+    applyNoteOp(opDeleteNote(noteEditCtx, noteTarget, atApi), t("这个音符不能删除"));
+  };
+  const toggleRest = () => {
+    if (!noteEditCtx || !noteTarget || !atApi) return;
+    applyNoteOp(opToggleRest(noteEditCtx, noteTarget, atApi), t("这个拍点不能转换休止符"));
+  };
+  const undoNoteEdit = () => {
+    if (!noteEditCtx || !atApi) return;
+    const entry = noteJournalRef.current.pop();
+    if (!entry) return;
+    entry.undo(noteEditCtx);
+    refreshScore(noteEditCtx, atApi);
+    setNoteJournalCount(noteJournalRef.current.length);
+    setNoteTarget(null);
+    rebuildNoteCtx();
+  };
+  undoNoteEditRef.current = undoNoteEdit;
+
+  // 修正模式快捷键:Ctrl/Cmd+Z 撤销,Esc 收起浮层
+  useEffect(() => {
+    if (!noteEditOn) return;
+    const onKey = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const inField =
+        targetEl &&
+        (targetEl instanceof HTMLInputElement ||
+          targetEl instanceof HTMLTextAreaElement ||
+          targetEl.isContentEditable);
+      if (e.key === "Escape") {
+        setNoteTarget(null);
+        return;
+      }
+      if (inField) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        undoNoteEditRef.current();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [noteEditOn]);
+
+  const saveNoteEdits = async () => {
+    if (!noteEditCtx || !s) return;
+    setSavingNoteEdits(true);
+    try {
+      const res = validateAndSerialize(noteEditCtx);
+      if (!res.ok) {
+        showToast({ message: `${t("保存被拦截")}:${res.error}` }, 8000);
+        return;
+      }
+      await api.saveScoreXml(scoreId, res.xml);
+      closeNoteEdit();
+      setLoadKey((k) => k + 1); // 重载让播放也反映修改(render() 不重新生成 MIDI)
+      queryClient.invalidateQueries({ queryKey: ["score", scoreId] });
+      showToast({ message: t("修正已保存,谱面已刷新") });
+    } catch (e) {
+      showToast({ message: `${t("保存失败")}:${String(e)}` }, 8000);
+    } finally {
+      setSavingNoteEdits(false);
+    }
+  };
+
+  const onNoteMouseDown = (note: model.Note) => {
+    if (!noteEditOn || !noteEditCtx) return;
+    const target = resolveNote(noteEditCtx, note);
+    if (!target) {
+      showToast({ message: t("该小节结构复杂,暂不支持修正") }, 4000);
+      return;
+    }
+    setNoteTarget(target);
+  };
+  const onBeatMouseDown = (beat: model.Beat) => {
+    if (!noteEditOn || !noteEditCtx) return;
+    // 音符点击走 onNoteMouseDown;这里只接休止/空拍(休止转音符)
+    if (beat.notes.length > 0) return;
+    const target = resolveRestBeat(noteEditCtx, beat);
+    if (!target) return;
+    setNoteTarget(target);
+  };
+
   const saveMeta = useMutation({
     mutationFn: async () => {
       await api.updateScore(
@@ -189,6 +392,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         draft.title || s?.title || "未命名",
         draft.composer || undefined,
         draft.instrument,
+        normalizeReferenceUrl(draft.referenceUrl) ?? undefined,
       );
       // 标签:顿号/逗号/空格分隔
       await api.set_score_tags(
@@ -219,8 +423,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
 
   const exportSource = async () => {
     if (!s) return;
-    const isGp = s.sourceType === "gp";
-    const ext = isGp ? "gp" : "xml";
+    // 扩展名按实际落盘文件推导:六线谱 AI 转录产物是 .atx(alphaTex),此前一律 .xml 会导出错误后缀
+    const ext = s.sourceType === "gp" ? "gp" : s.musicxmlPath?.toLowerCase().endsWith(".atx") ? "atx" : "xml";
     const target = await api.pickSavePath(`${safeName(s.title)}.${ext}`, ext);
     if (target) {
       await api.exportScoreSource(s.id, target);
@@ -477,22 +681,34 @@ ${body}
     return () => document.removeEventListener("keydown", onKey);
   }, [atApi, playing, isPlayable, showAtxEditor, showLog, editing]);
 
-  // 练习时长追踪:真正播放时累计,每 30 秒落一条 practice_log;暂停/离开把 ≥5 秒的尾巴也落掉
+  // 练习时长追踪:真正播放时累计,每 30 秒落一条 practice_log;暂停/离开把 ≥5 秒的尾巴也落掉。
+  // 速度爬梯:落日志时带上当前有效 BPM(曲子基准速度 × 播放倍率)和生效的循环段落(按段归因)
   const playedSecondsRef = useRef(0);
+  const activeSegmentRef = useRef<string | null>(null);
+  const onActiveSegmentChange = (id: string | null) => {
+    activeSegmentRef.current = id;
+  };
   useEffect(() => {
     if (!playing || !isPlayable) return;
+    const logPractice = () => {
+      const tempo = scoreModelRef.current?.tempo;
+      const speed = practiceRef.current?.speed ?? 1;
+      const bpm = tempo && tempo > 0 ? Math.round(tempo * speed) : null;
+      api
+        .add_practice_time(scoreId, playedSecondsRef.current, bpm ?? undefined, activeSegmentRef.current ?? undefined)
+        .catch(() => {});
+      playedSecondsRef.current = 0;
+    };
     const t = window.setInterval(() => {
       playedSecondsRef.current += 5;
       if (playedSecondsRef.current >= 30) {
-        api.add_practice_time(scoreId, playedSecondsRef.current).catch(() => {});
-        playedSecondsRef.current = 0;
+        logPractice();
       }
     }, 5000);
     return () => {
       window.clearInterval(t);
       if (playedSecondsRef.current >= 5) {
-        api.add_practice_time(scoreId, playedSecondsRef.current).catch(() => {});
-        playedSecondsRef.current = 0;
+        logPractice();
       }
     };
   }, [playing, isPlayable, scoreId]);
@@ -633,6 +849,16 @@ ${body}
               aria-label={t("标签")}
               className="w-40 rounded-lg border border-hair-strong bg-paper-bright px-2 py-1 text-sm text-bind outline-none placeholder:text-bind/40 focus:border-ink"
             />
+            <input
+              value={draft.referenceUrl}
+              onChange={(e) => setDraft((d) => ({ ...d, referenceUrl: e.target.value }))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") saveMeta.mutate();
+              }}
+              placeholder={t("参考链接（YouTube/B站）")}
+              aria-label={t("参考链接")}
+              className="w-48 rounded-lg border border-hair-strong bg-paper-bright px-2 py-1 text-sm text-bind outline-none placeholder:text-bind/40 focus:border-ink"
+            />
             <select
               value={draft.instrument}
               onChange={(e) => setDraft((d) => ({ ...d, instrument: e.target.value }))}
@@ -670,6 +896,7 @@ ${body}
                       composer: s.composer ?? "",
                       instrument: s.instrument,
                       tags: s.tags.join("、"),
+                      referenceUrl: s.referenceUrl ?? "",
                     });
                     setEditing(true);
                   }}
@@ -687,6 +914,20 @@ ${body}
               {statusText}
               {s?.tags?.length ? ` · ${s.tags.map((t) => `#${t}`).join(" ")}` : ""}
             </div>
+            {s?.referenceUrl && (
+              <button
+                onClick={() =>
+                  openUrl(normalizeReferenceUrl(s.referenceUrl!) ?? s.referenceUrl!).catch(
+                    (e) => showToast({ message: String(e) }, 6000),
+                  )
+                }
+                className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-xs text-ink/70 underline decoration-hair-strong underline-offset-2 hover:text-ink"
+                title={s.referenceUrl}
+              >
+                <span className="truncate">{s.referenceUrl.replace(/^https?:\/\//, "")}</span>
+                <span aria-hidden>↗</span>
+              </button>
+            )}
           </div>
         )}
         <div className="flex-1" />
@@ -719,14 +960,40 @@ ${body}
               }}
             />
           )}
-          {isPlayable && <ExportMenu onMidi={() => exportMidi()} onSource={() => exportSource()} />}
+          {canNoteEdit && (
+            <button
+              onClick={() => (noteEditOn ? tryExitNoteEdit() : enterNoteEdit())}
+              aria-pressed={noteEditOn}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm ${
+                noteEditOn
+                  ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                  : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+              }`}
+            >
+              <IconEdit size={13} />
+              {noteEditOn ? t("退出修正") : t("修正音符")}
+            </button>
+          )}
+          {isPlayable && (
+            <ExportMenu
+              onMidi={() => exportMidi()}
+              onSource={() => exportSource()}
+              sourceLabel={
+                s?.sourceType === "gp"
+                  ? t("导出 Guitar Pro 文件")
+                  : s?.musicxmlPath?.toLowerCase().endsWith(".atx")
+                    ? t("导出 alphaTex")
+                    : t("导出 MusicXML")
+              }
+            />
+          )}
           <OverflowMenu items={overflowItems} />
         </div>
         {canRecognize && (
           <button
             onClick={() => {
-              // 已有用户校对保存的谱文时，重识别会覆盖它——先确认
-              if (s?.musicxmlPath?.endsWith(".atx")) setConfirmingRerecognize(true);
+              // 已有用户校对/手改的谱文时，重识别会覆盖它——先确认
+              if (s?.musicxmlPath?.endsWith(".atx") || s?.hasEdits) setConfirmingRerecognize(true);
               else recognize.mutate();
             }}
             disabled={s?.status === "processing"}
@@ -801,6 +1068,8 @@ ${body}
                   const next = useUi.getState().advancePlayQueue();
                   if (next) openScore(next);
                 },
+                onNoteMouseDown,
+                onBeatMouseDown,
               }}
             />
             </div>
@@ -951,6 +1220,84 @@ ${body}
           </div>
         )}
 
+        {/* 音符修正浮层:顶部居中,操作收拢在一行 */}
+        {noteEditOn && (
+          <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center px-3">
+            <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1.5 rounded-xl border border-hair bg-paper-bright/95 px-3 py-2 shadow-lg">
+              {noteTarget ? (
+                <>
+                  <span className="whitespace-nowrap text-xs font-semibold text-bind">
+                    {t("小节 {n}", { n: String(noteTarget.measure.measureIndex + 1) })}
+                    {noteTarget.note
+                      ? ` · ${pitchName(
+                          readPitch(noteTarget.beat.noteEls[noteTarget.noteIndex]) ?? {
+                            step: "?", alter: 0, octave: 0,
+                          },
+                        )}`
+                      : ` · ${t("休止符")}`}
+                  </span>
+                  <span className="h-4 w-px bg-hair-strong" aria-hidden="true" />
+                  {noteTarget.note ? (
+                    <>
+                      <OpBtn onClick={() => shiftPitch(-1, 0)} label="−½" title={t("降半音")} />
+                      <OpBtn onClick={() => shiftPitch(1, 0)} label="+½" title={t("升半音")} />
+                      <OpBtn onClick={() => shiftPitch(0, -1)} label="−8ve" title={t("降八度")} />
+                      <OpBtn onClick={() => shiftPitch(0, 1)} label="+8ve" title={t("升八度")} />
+                      <span className="h-4 w-px bg-hair-strong" aria-hidden="true" />
+                      {durationChoices.map(({ d, label }) => (
+                        <OpBtn
+                          key={label}
+                          onClick={() => setDuration(d)}
+                          label={label}
+                          title={t("改时值（再点同档位切附点）")}
+                          active={noteTarget.beat.modelBeat?.duration === d}
+                        />
+                      ))}
+                      <span className="h-4 w-px bg-hair-strong" aria-hidden="true" />
+                      <OpBtn onClick={toggleRest} label={t("转休止")} title={t("音符转休止符")} />
+                      <OpBtn onClick={deleteNote} label={t("删除")} title={t("删除音符")} danger />
+                    </>
+                  ) : (
+                    <OpBtn
+                      onClick={toggleRest}
+                      label={t("转音符")}
+                      title={t("休止符转音符(默认取前一个音的音高)")}
+                    />
+                  )}
+                </>
+              ) : (
+                <span className="whitespace-nowrap text-xs text-bind/60">
+                  {t("点击谱面音符开始修正 · 保存后播放才会反映修改")}
+                </span>
+              )}
+              <span className="h-4 w-px bg-hair-strong" aria-hidden="true" />
+              <button
+                onClick={() => undoNoteEditRef.current()}
+                disabled={noteJournalCount === 0}
+                title={t("撤销 (Ctrl+Z)")}
+                className="whitespace-nowrap rounded-md border border-hair-strong px-2 py-0.5 text-[11px] text-bind/70 hover:bg-paper-dim disabled:opacity-40"
+              >
+                {t("撤销")}
+                {noteJournalCount > 0 ? ` (${noteJournalCount})` : ""}
+              </button>
+              <button
+                onClick={tryExitNoteEdit}
+                className="whitespace-nowrap rounded-md border border-hair-strong px-2 py-0.5 text-[11px] text-bind/70 hover:bg-paper-dim"
+              >
+                {t("退出修正")}
+              </button>
+              <button
+                onClick={() => saveNoteEdits()}
+                disabled={savingNoteEdits}
+                className="whitespace-nowrap rounded-md bg-ink px-2.5 py-0.5 text-[11px] font-semibold text-paper hover:bg-ink-bright disabled:opacity-50"
+              >
+                {savingNoteEdits ? t("保存中…") : t("保存修正")}
+                {noteJournalCount > 0 && !savingNoteEdits ? " •" : ""}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 原图对照层 */}
         {showOriginal && originalUrl && (
           <div className="max-h-[40%] shrink-0 overflow-auto border-t border-hair bg-paper-dim/70 p-3">
@@ -1034,6 +1381,9 @@ ${body}
               : null
           }
           onPractice={schedulePractice}
+          baseTempo={scoreModelRef.current?.tempo}
+          initialTargetBpm={practice.data?.targetBpm}
+          onActiveSegmentChange={onActiveSegmentChange}
           onToggleMute={(track) => {
             if (!atApi) return;
             const current = tracks.find((t) => t.track.index === track.index);
@@ -1267,17 +1617,34 @@ ${body}
         onCancel={() => setConfirmingDelete(false)}
       />
 
-      {/* 重新识别守卫：覆盖已校对谱文前先确认 */}
+      {/* 重新识别守卫：覆盖已校对/手改谱文前先确认 */}
       <ConfirmDialog
         open={confirmingRerecognize}
         title={t("重新识别")}
-        message={t("当前谱文包含已保存的校对内容，重新识别将用新的识别结果覆盖它。原扫描图保留。")}
+        message={
+          s?.musicxmlPath?.endsWith(".atx")
+            ? t("当前谱文包含已保存的校对内容，重新识别将用新的识别结果覆盖它。原扫描图保留。")
+            : t("该曲谱包含手动修正过的音符，重新识别将覆盖修正结果。原扫描图保留。")
+        }
         confirmLabel={t("覆盖并重识")}
         onConfirm={() => {
           setConfirmingRerecognize(false);
           recognize.mutate();
         }}
         onCancel={() => setConfirmingRerecognize(false)}
+      />
+
+      {/* 音符修正脏退出守卫 */}
+      <ConfirmDialog
+        open={confirmDiscardNoteEdits}
+        title={t("放弃未保存的修正？")}
+        message={t("音符修正尚未保存，退出后将丢失。")}
+        confirmLabel={t("放弃修改")}
+        onConfirm={() => {
+          setConfirmDiscardNoteEdits(false);
+          closeNoteEdit();
+        }}
+        onCancel={() => setConfirmDiscardNoteEdits(false)}
       />
 
       {/* 编辑器脏草稿守卫 */}
@@ -1420,8 +1787,8 @@ function OriginalMenu({
   );
 }
 
-/// 导出下拉菜单（收拢 MIDI / 乐谱文件两个入口）
-function ExportMenu({ onMidi, onSource }: { onMidi: () => void; onSource: () => void }) {
+/// 导出下拉菜单（收拢 MIDI / 乐谱源文件两个入口）
+function ExportMenu({ onMidi, onSource, sourceLabel }: { onMidi: () => void; onSource: () => void; sourceLabel: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   useDismissOnEsc(open, () => setOpen(false));
@@ -1465,11 +1832,43 @@ function ExportMenu({ onMidi, onSource }: { onMidi: () => void; onSource: () => 
               }}
               className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim"
             >
-              {t("导出乐谱文件")}
+              {sourceLabel}
             </button>
           </div>
         </>
       )}
     </div>
+  );
+}
+
+/// 修正浮层里的小操作钮（音高步进/时值档位/转换）
+function OpBtn({
+  onClick,
+  label,
+  title,
+  danger = false,
+  active = false,
+}: {
+  onClick: () => void;
+  label: string;
+  title: string;
+  danger?: boolean;
+  active?: boolean;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      aria-label={title}
+      className={`shrink-0 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${
+        active
+          ? "border-ink/50 bg-ink/10 text-ink"
+          : danger
+            ? "border-hair text-bind/70 hover:border-spot-fail/40 hover:bg-spot-fail/10 hover:text-spot-fail"
+            : "border-hair-strong text-bind/70 hover:bg-paper-dim hover:text-ink"
+      }`}
+    >
+      {label}
+    </button>
   );
 }

@@ -22,6 +22,12 @@ pub struct Score {
     /// 自定义标签(风格/难度等,JSON 数组存储)
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 原曲参考链接(YouTube/B站等,详情页一键打开)
+    #[serde(default)]
+    pub reference_url: Option<String>,
+    /// 音符纠错编辑已保存过(重新识别会覆盖手改,弹确认时要提示)
+    #[serde(default)]
+    pub has_edits: bool,
     pub page_count: i64,
     pub error_message: Option<String>,
     pub created_at: String,
@@ -106,6 +112,9 @@ pub struct PracticeState {
     pub metronome_volume: f64,
     #[serde(default)]
     pub count_in_enabled: bool,
+    /// 目标速度(BPM,练习爬梯的终点;空 = 未设置)
+    #[serde(default)]
+    pub target_bpm: Option<i64>,
 }
 
 fn default_metronome_volume() -> f64 {
@@ -121,6 +130,9 @@ pub struct AbSegment {
     pub name: String,
     pub start_tick: i64,
     pub end_tick: i64,
+    /// 该分段的目标速度(BPM;空 = 未设置)
+    #[serde(default)]
+    pub target_bpm: Option<i64>,
 }
 
 /// 练习统计:每曲合计
@@ -142,6 +154,27 @@ pub struct DailyPractice {
     /// YYYY-MM-DD
     pub day: String,
     pub seconds: i64,
+}
+
+/// 速度练习记录:一条带 BPM 的练习日志(bpm 为空的历史行不会返回)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TempoRow {
+    pub played_at: String,
+    pub bpm: i64,
+    pub seconds: i64,
+    /// 练的是哪个已保存分段(整曲练习为 None)
+    pub segment_id: Option<String>,
+}
+
+/// 速度爬梯汇总:每曲已录到的最快 BPM + 目标
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TempoStatRow {
+    pub score_id: String,
+    pub title: String,
+    pub max_bpm: i64,
+    pub target_bpm: Option<i64>,
 }
 
 /// 歌单
