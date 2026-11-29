@@ -54,6 +54,7 @@ pub struct AppState {
     pub resource_dir: Option<PathBuf>,
     pub app_handle: tauri::AppHandle,
     pub queue: Arc<OmrQueue>,
+    pub midi: Arc<crate::midi::MidiListener>,
 }
 
 /// 取消句柄：flag 由回调置位，watcher 线程观察到后杀掉子进程

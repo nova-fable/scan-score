@@ -141,6 +141,30 @@ const EN: Record<string, string> = {
   "音符修正尚未保存，退出后将丢失。": "Unsaved note fixes will be lost when you exit.",
   "该曲谱包含手动修正过的音符，重新识别将覆盖修正结果。原扫描图保留。":
     "This score contains manually fixed notes; re-recognition will overwrite them. The original scan is kept.",
+  // ---- 跟随练习 ----
+  "跟随练习（MIDI 弹到哪谱子跟到哪）": "Follow mode (score tracks your MIDI playing)",
+  "跟随练习": "Follow mode",
+  "跟随": "Follow",
+  "MIDI 输入": "MIDI input",
+  "重新扫描设备": "Rescan devices",
+  "跟随范围": "Follow range",
+  "全部谱表": "All staves",
+  "谱表 {n}": "Staff {n}",
+  "匹配严格度": "Match strictness",
+  "宽松（手分离/常弹错）": "Loose (hands-separate / frequent errors)",
+  "严格（双手齐弹较熟练）": "Strict (both hands, fairly fluent)",
+  "开启后监听 MIDI 输入,弹到哪谱子跟到哪":
+    "Turn on to listen to MIDI input — the score follows your playing",
+  "跟随中 · 小节 {n}": "Following · bar {n}",
+  "漂移了——点谱面任意音符重新对齐": "Drifted — click any note on the sheet to re-align",
+  "全曲弹完 🎉": "Whole song played 🎉",
+  "等待弹奏…": "Waiting for you to play…",
+  "蓝牙键盘请先在系统「音频 MIDI 设置」里完成配对":
+    "Pair your Bluetooth keyboard in Audio MIDI Setup first",
+  "这首谱没有可跟随的音符": "This score has no notes to follow",
+  "没有找到 MIDI 输入设备——请确认键盘已连接或配对":
+    "No MIDI input found — make sure the keyboard is connected or paired",
+  "MIDI 设备已断开，跟随暂停": "MIDI device disconnected — follow paused",
   "编辑信息": "Edit info",
   "暂停": "Pause",
   "播放": "Play",

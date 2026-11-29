@@ -1,5 +1,5 @@
 // alphaTab 封装：加载乐谱字节，渲染谱面 + 内置合成器播放
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlphaTabApi, ScrollMode, Settings, model, synth } from "@coderline/alphatab";
 import { normalizeScoreData } from "../lib/musicxml";
 
@@ -27,6 +27,10 @@ interface Props {
   loopActive?: boolean;
   /// 播放跟随方式（见 FollowMode）
   follow?: FollowMode;
+  /// 跟随练习模式：MIDI 对齐到的当前拍（null = 尚未开始/已停止）
+  followBeat?: model.Beat | null;
+  /// 跟随模式下点击谱面重新对齐
+  followReanchor?: (beat: model.Beat) => void;
   onReady?: (api: AlphaTabApi) => void;
   callbacks?: ViewerCallbacks;
 }
@@ -63,7 +67,16 @@ const FONT_DIRECTORY = "/font/";
 const scrollModeOf = (follow: FollowMode) =>
   follow === "onDemand" ? ScrollMode.OffScreen : ScrollMode.Continuous;
 
-export default function ScoreViewer({ data, night = false, loopActive = false, follow = "line", onReady, callbacks }: Props) {
+export default function ScoreViewer({
+  data,
+  night = false,
+  loopActive = false,
+  follow = "line",
+  followBeat = null,
+  followReanchor,
+  onReady,
+  callbacks,
+}: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<AlphaTabApi | null>(null);
@@ -71,6 +84,15 @@ export default function ScoreViewer({ data, night = false, loopActive = false, f
   cbRef.current = callbacks;
   const readyRef = useRef(onReady);
   readyRef.current = onReady;
+  const reanchorRef = useRef(followReanchor);
+  reanchorRef.current = followReanchor;
+  /// 跟随光标的容器坐标（boundsLookup 是容器绝对坐标，滚动不变）
+  const [followBox, setFollowBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   // 初始化 api（一次）
   useEffect(() => {
@@ -163,6 +185,61 @@ export default function ScoreViewer({ data, night = false, loopActive = false, f
     api.updateSettings();
   }, [follow]);
 
+  // 跟随光标定位：followBeat 变化或谱面重绘（夜色切换/缩放都会触发 render）后重算。
+  // boundsLookup 在 postRenderFinished 时才有效（worker 回传并 finish 之后）
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api) return;
+    const update = () => {
+      if (!followBeat || !api.boundsLookup) {
+        setFollowBox(null);
+        return;
+      }
+      const b = api.boundsLookup.findBeat(followBeat);
+      if (!b) {
+        setFollowBox(null);
+        return;
+      }
+      const mb = b.barBounds.masterBarBounds.visualBounds;
+      setFollowBox({
+        left: b.realBounds.x,
+        top: mb.y,
+        width: Math.max(b.realBounds.w, 10),
+        height: mb.h,
+      });
+      // 自动滚动：目标小节不在视口内时滚到上三分之一处
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const bottom = mb.y + mb.h;
+        if (mb.y < scroller.scrollTop + 8 || bottom > scroller.scrollTop + scroller.clientHeight - 8) {
+          scroller.scrollTo({
+            top: Math.max(0, mb.y - scroller.clientHeight / 3),
+            behavior: "smooth",
+          });
+        }
+      }
+    };
+    update();
+    const unlisten = api.postRenderFinished.on(update);
+    return unlisten;
+  }, [followBeat]);
+
+  // 跟随模式点击重锚定：点谱面任意音符 → 从那里继续对齐
+  useEffect(() => {
+    if (!followReanchor) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const api = apiRef.current;
+      if (!api?.boundsLookup) return;
+      const rect = el.getBoundingClientRect();
+      const beat = api.boundsLookup.getBeatAtPos(e.clientX - rect.left, e.clientY - rect.top);
+      if (beat) reanchorRef.current?.(beat);
+    };
+    el.addEventListener("mousedown", onMouseDown);
+    return () => el.removeEventListener("mousedown", onMouseDown);
+  }, [followReanchor]);
+
   // 加载数据变化（自动分流：alphaTex 文本 vs 二进制谱格式）
   useEffect(() => {
     const api = apiRef.current;
@@ -184,7 +261,19 @@ export default function ScoreViewer({ data, night = false, loopActive = false, f
       className={`at-viewer flex-1 overflow-auto bg-paper-bright ${loopActive ? "at-loop" : ""}`}
     >
       {/* alphaTab 的容器（光标也挂在这里）；滚动交给外层，播放跟随才找得到正确的滚动容器 */}
-      <div ref={containerRef} />
+      <div ref={containerRef} className="relative">
+        {followBox && (
+          <div
+            className="at-follow-cursor"
+            style={{
+              left: followBox.left,
+              top: followBox.top,
+              width: followBox.width,
+              height: followBox.height,
+            }}
+          />
+        )}
+      </div>
     </div>
   );
 }

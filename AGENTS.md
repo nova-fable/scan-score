@@ -55,6 +55,16 @@
 - dry-run 验证法（保留这个方法论）：临时探针页 + CORS 静态服务把 `~/Library/Application Support/.../scores/<id>/score.xml` 喂给浏览器，走生产同款链路（parseScoreDocument + normalizeScoreData ?? 原字节）加载后 buildEditContext 全谱比对，再真实执行改音高/改时值/转休止/删除 → 序列化 → 全新 api 重载复验 → 全部撤销 → 再复验。5 份真实 OMR 产物 211/211 小节通过后才放开 UI
 - 已知限制（有意为之）：tie/slur 跨音符联动不处理（改 tie 音符两端会失配）；`render()` 不重新生成 MIDI，编辑后的播放要等保存重载；GP 谱无导出器不可编辑，`.atx` 继续走 alphaTex 校对编辑器
 
+## 跟随练习模式（score-follow.ts + midi.rs，v0.7）
+
+- **纯内容匹配（音高集合）有理论上限**：弹到哪跟到哪的判定只看音高多重集，重复的音乐内容与"重弹刚练的段落"在音高层面**不可区分**。探针实测任何内容型重弹守卫都会在重复音型曲谱上误吞正常 feed（River Flows in You 完美演奏被吞 30 次），最终方案是**不设重弹守卫**——重复弹奏靠"光标只进不退 + 漂移后点谱面重锚定"兜底；完整解法是在线 DTW（带时间连续性），留给后续迭代
+- **前进必须限幅 d ∈ {0,1}**（d0 直击 + d1 恢复）：宽窗（≥3 步）在琶音类曲谱上必然被"错音碰巧像后面某步"诱跳一次，之后单调前进永久漂移（整首失配、数百 stray）。恢复通路靠**远距精确恢复**（d ∈ [2,12) 且 score ≥ 0.95 且 precision = 1.0，即弹的确实是某步的精确内容）——错音簇几乎不可能伪造精确命中
+- **precision（弹的音 ∩ 该步 / 弹的音）是错音与漏弹的真正判别器**：漏弹恢复时弹的是某一步的精确内容（p=1.0），错音簇必然混入谱外音（p < 0.9）。加权和用 0.7·p + 0.3·r（precision 主导）：手分离子集演奏 p=1、r 低 → 分数仍高
+- 判定顺序重要：d0 推进 → d1 → 原地等待 → 远距恢复 → stray。原地等待放 d1 之后（音阶进行里下一簇与当前步 p≈0.5，先判 stay 会吞掉漏弹恢复）
+- MIDI 管线：`midir` 蓝牙键盘经系统 CoreMIDI 配对后就是普通端口（无需应用侧权限）；连接被系统关闭时 midir 回调收到 `[0xF0, 0xFF]`，据此发断开事件；`MidiInputConnection` 是泛型（`<T>` 对应回调共享数据，用 `()`）
+- 前端事件闭包跨渲染存活：midi://note 的 listener 在 toggleFollow 时订阅（unlisten 存 ref），闭包里只能用 ref 和 setState，不能直接读 state（陈旧闭包）
+- alphaTab 自绘光标：`boundsLookup.findBeat(beat)` 给容器绝对坐标（`onNotesX` 是光标 x，`masterBarBounds.visualBounds.y/h` 是系统高），overlay div 放进 alphaTab 容器内即可；bounds 在 `postRenderFinished` 后才有效（重绘后要重算）；这是自绘 div（left/top 定位），不走 alphaTab 光标的 transform:scale 机制，可以安全用圆角/border
+
 ## Audiveris（OMR）
 
 - CLI 实测（5.11.0）：`Audiveris -batch -export -output <dir> <input.png|pdf>`，位置参数即可；每张图一个 book，**PDF 自带多 sheet**

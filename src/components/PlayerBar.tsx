@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlphaTabApi, model } from "@coderline/alphatab";
 import { api as tauriApi, type AbSegment } from "../lib/tauri";
+import type { FollowScope, FollowStatus } from "../lib/score-follow";
 import {
   IconClose,
   IconList,
@@ -38,6 +39,17 @@ interface Props {
   baseTempo?: number;
   /// 已保存的目标速度（BPM；null = 未设置）
   initialTargetBpm?: number | null;
+  /// 跟随练习模式（MIDI 弹到哪谱子跟到哪）
+  followOn?: boolean;
+  followStatus?: FollowStatus | null;
+  followScope?: FollowScope;
+  followStrict?: "loose" | "strict";
+  midiDevice?: string;
+  staffCount?: number;
+  onToggleFollow?: () => void;
+  onFollowScopeChange?: (scope: FollowScope) => void;
+  onFollowStrictChange?: (mode: "loose" | "strict") => void;
+  onMidiDeviceChange?: (device: string) => void;
   /// 练习状态变化上报（父级防抖落库）
   onPractice?: (p: {
     speed?: number;
@@ -81,6 +93,16 @@ export default function PlayerBar({
   initialCountIn,
   baseTempo,
   initialTargetBpm,
+  followOn = false,
+  followStatus = null,
+  followScope = "all",
+  followStrict = "loose",
+  midiDevice = "",
+  staffCount = 0,
+  onToggleFollow,
+  onFollowScopeChange,
+  onFollowStrictChange,
+  onMidiDeviceChange,
   onPractice,
   onActiveSegmentChange,
 }: Props) {
@@ -142,6 +164,21 @@ export default function PlayerBar({
   );
   const currentBpm =
     baseTempo && baseTempo > 0 ? Math.round(baseTempo * (speed || 1)) : null;
+  // 跟随练习:MIDI 设备列表(面板展开/开启时才拉取)与状态文案
+  const midiInputs = useQuery({
+    queryKey: ["midiInputs"],
+    queryFn: () => tauriApi.listMidiInputs(),
+    enabled: followOn,
+  });
+  const followStatusText = !followOn
+    ? t("开启后监听 MIDI 输入,弹到哪谱子跟到哪")
+    : followStatus?.state === "aligned"
+      ? t("跟随中 · 小节 {n}", { n: String(followStatus.bar ?? "") })
+      : followStatus?.state === "drift"
+        ? t("漂移了——点谱面任意音符重新对齐")
+        : followStatus?.state === "done"
+          ? t("全曲弹完 🎉")
+          : t("等待弹奏…");
   // 当前生效的已保存段落（练习日志按此归因）；手动标 A-B 不属于任何段落
   const [activeSegId, setActiveSegId] = useState<string | null>(null);
   useEffect(() => {
@@ -635,6 +672,92 @@ export default function PlayerBar({
 
       {/* 声音与轨道簇（内距 8px） */}
       <div className="flex items-center gap-2">
+        {/* 跟随练习:MIDI 键盘弹到哪谱子跟到哪;hover 面板管设备/范围/严格度 */}
+        {onToggleFollow && (
+          <div className="group/follow relative flex items-center">
+            <button
+              onClick={onToggleFollow}
+              aria-pressed={followOn}
+              className={`h-8 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-semibold ${
+                followOn
+                  ? "border-gold bg-gold/15 text-ink"
+                  : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+              }`}
+              title={t("跟随练习（MIDI 弹到哪谱子跟到哪）")}
+              aria-label={t("跟随练习")}
+            >
+              {t("跟随")}
+            </button>
+            <div className="pointer-events-none absolute bottom-full left-1/2 z-30 -translate-x-1/2 pb-1.5 opacity-0 transition-opacity duration-150 group-focus-within/follow:pointer-events-auto group-focus-within/follow:opacity-100 group-hover/follow:pointer-events-auto group-hover/follow:opacity-100">
+              <div className="w-72 rounded-lg border border-hair bg-paper-bright p-3 shadow-lg">
+                <label className="flex items-center gap-2 whitespace-nowrap text-xs text-bind/60">
+                  {t("MIDI 输入")}
+                  <select
+                    value={midiDevice}
+                    onChange={(e) => onMidiDeviceChange?.(e.target.value)}
+                    aria-label={t("MIDI 输入")}
+                    className="min-w-0 flex-1 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-1 text-xs text-bind outline-none focus:border-ink"
+                  >
+                    {(midiInputs.data ?? []).map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                    {midiDevice && !(midiInputs.data ?? []).includes(midiDevice) && (
+                      <option value={midiDevice}>{midiDevice}</option>
+                    )}
+                  </select>
+                  <button
+                    onClick={() => midiInputs.refetch()}
+                    className="shrink-0 rounded-md border border-hair-strong px-1.5 py-1 text-[11px] text-bind/60 hover:bg-paper-dim"
+                    title={t("重新扫描设备")}
+                    aria-label={t("重新扫描设备")}
+                  >
+                    ⟳
+                  </button>
+                </label>
+                <label className="mt-2 flex items-center gap-2 whitespace-nowrap text-xs text-bind/60">
+                  {t("跟随范围")}
+                  <select
+                    value={String(followScope)}
+                    onChange={(e) =>
+                      onFollowScopeChange?.(e.target.value === "all" ? "all" : Number(e.target.value))
+                    }
+                    aria-label={t("跟随范围")}
+                    className="min-w-0 flex-1 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-1 text-xs text-bind outline-none focus:border-ink"
+                  >
+                    <option value="all">{t("全部谱表")}</option>
+                    {Array.from({ length: staffCount }, (_, i) => (
+                      <option key={i} value={String(i)}>
+                        {t("谱表 {n}", { n: String(i + 1) })}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="mt-2 flex items-center gap-2 whitespace-nowrap text-xs text-bind/60">
+                  {t("匹配严格度")}
+                  <select
+                    value={followStrict}
+                    onChange={(e) => onFollowStrictChange?.(e.target.value as "loose" | "strict")}
+                    aria-label={t("匹配严格度")}
+                    className="min-w-0 flex-1 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-1 text-xs text-bind outline-none focus:border-ink"
+                  >
+                    <option value="loose">{t("宽松（手分离/常弹错）")}</option>
+                    <option value="strict">{t("严格（双手齐弹较熟练）")}</option>
+                  </select>
+                </label>
+                <div className="mt-2 border-t border-hair pt-2 text-[11px] leading-4 text-bind/55">
+                  {followStatusText}
+                </div>
+                {!followOn && (
+                  <div className="mt-1.5 text-[10px] leading-4 text-bind/45">
+                    {t("蓝牙键盘请先在系统「音频 MIDI 设置」里完成配对")}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
         {/* 节拍器:hover 弹出上方音量面板;滑杆拖到 0 即关闭,拉起即开启 */}
         <div className="group/metro relative flex items-center">
         <button

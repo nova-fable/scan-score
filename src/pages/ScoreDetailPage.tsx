@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlphaTabApi, LayoutMode, midi, model } from "@coderline/alphatab";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, readAssetBytes, type PracticeState, type Score } from "../lib/tauri";
+import { api, events, readAssetBytes, type MidiNoteEvent, type PracticeState, type Score } from "../lib/tauri";
 import { analyzeSheetLayout, type SheetSystem } from "../lib/sheet-layout";
 import { parseScoreDocument } from "../lib/musicxml";
 import {
@@ -22,6 +22,13 @@ import {
   type JournalEntry,
   type NoteTarget,
 } from "../lib/score-edit";
+import {
+  CLUSTER_WINDOW_MS,
+  FollowAligner,
+  extractFollowSteps,
+  type FollowScope,
+  type FollowStatus,
+} from "../lib/score-follow";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
@@ -59,6 +66,9 @@ const NIGHT_KEY = "scanscore.viewerNight";
 
 /// 播放跟随方式同样是阅读习惯（不是单曲属性），与夜间模式一起走 localStorage
 const FOLLOW_KEY = "scanscore.scrollFollow";
+
+/// 跟随练习的 MIDI 设备偏好（硬件相关，localStorage 即可）
+const MIDI_DEVICE_KEY = "scanscore.midiInput";
 
 /// 导出文件名消毒：Windows 禁用字符（/ \ : * ? " < > |）与首尾空白
 const safeName = (s: string) =>
@@ -384,6 +394,170 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     if (!target) return;
     setNoteTarget(target);
   };
+
+  // ---- 跟随练习模式（MIDI 弹到哪谱子跟到哪）----
+  // 管线:Rust midir 收 note-on → midi://note 事件 → 30ms 聚簇 → FollowAligner 对齐
+  // → followBeat → ScoreViewer 光标。对齐器与步序挂 ref(事件闭包跨渲染存活);
+  // 谱面重载后旧 model.Beat 全部失效,onScoreLoaded 里重建。
+  const [followOn, setFollowOn] = useState(false);
+  const [followBeat, setFollowBeat] = useState<model.Beat | null>(null);
+  const [followStatus, setFollowStatus] = useState<FollowStatus>({ state: "idle", bar: null });
+  const [followScope, setFollowScope] = useState<FollowScope>("all");
+  const [followStrict, setFollowStrict] = useState<"loose" | "strict">("loose");
+  const [midiDevice, setMidiDevice] = useState(() => localStorage.getItem(MIDI_DEVICE_KEY) ?? "");
+  const followAlignerRef = useRef<FollowAligner | null>(null);
+  const followUnlistenRef = useRef<(() => void) | null>(null);
+  const midiClusterRef = useRef<{ pitches: number[]; ts: number } | null>(null);
+  const midiClusterTimerRef = useRef<number | undefined>(undefined);
+
+  const staffCount = scoreModelRef.current?.tracks[0]?.staves.length ?? 0;
+
+  const buildFollowAligner = (score: model.Score, scope: FollowScope, strict: "loose" | "strict") => {
+    const steps = extractFollowSteps(score, scope);
+    followAlignerRef.current = new FollowAligner(steps, strict === "strict" ? 0.75 : 0.55);
+    // 光标先停在第 1 步，让用户看到起点；第一次命中后随弹奏推进
+    setFollowBeat(steps[0]?.beat ?? null);
+    setFollowStatus({ state: "idle", bar: steps[0]?.barIndex != null ? steps[0].barIndex + 1 : null });
+    return steps.length;
+  };
+
+  const flushMidiCluster = () => {
+    if (midiClusterTimerRef.current !== undefined) {
+      window.clearTimeout(midiClusterTimerRef.current);
+      midiClusterTimerRef.current = undefined;
+    }
+    const cluster = midiClusterRef.current;
+    midiClusterRef.current = null;
+    const aligner = followAlignerRef.current;
+    if (!cluster || !aligner) return;
+    aligner.feed(cluster.pitches);
+    const st = aligner.status();
+    setFollowStatus(st);
+    if (st.state === "aligned" || st.state === "drift") {
+      const step = aligner.currentStep();
+      // 命中后光标指向刚弹完的下一步内容;漂移时停在当前位置等待重锚定
+      setFollowBeat(step?.beat ?? null);
+    }
+  };
+
+  const onMidiNote = (e: MidiNoteEvent) => {
+    const now = performance.now();
+    const cluster = midiClusterRef.current;
+    if (cluster && now - cluster.ts <= CLUSTER_WINDOW_MS) {
+      cluster.pitches.push(e.pitch);
+    } else {
+      flushMidiCluster();
+      midiClusterRef.current = { pitches: [e.pitch], ts: now };
+    }
+    if (midiClusterTimerRef.current === undefined) {
+      midiClusterTimerRef.current = window.setTimeout(flushMidiCluster, CLUSTER_WINDOW_MS + 15);
+    }
+  };
+
+  const toggleFollow = async () => {
+    if (followOn) {
+      setFollowOn(false);
+      followUnlistenRef.current?.();
+      followUnlistenRef.current = null;
+      followAlignerRef.current = null;
+      setFollowBeat(null);
+      setFollowStatus({ state: "idle", bar: null });
+      api.stopMidiListener().catch(() => {});
+      return;
+    }
+    if (!scoreModelRef.current || !isPlayable) return;
+    const count = buildFollowAligner(scoreModelRef.current, followScope, followStrict);
+    if (count === 0) {
+      showToast({ message: t("这首谱没有可跟随的音符") }, 6000);
+      return;
+    }
+    let device = midiDevice;
+    if (!device) {
+      const ports = await api.listMidiInputs().catch(() => [] as string[]);
+      device = ports[0] ?? "";
+      setMidiDevice(device);
+    }
+    if (!device) {
+      showToast({ message: t("没有找到 MIDI 输入设备——请确认键盘已连接或配对") }, 6000);
+      return;
+    }
+    try {
+      await api.startMidiListener(device);
+    } catch (e) {
+      showToast({ message: String(e) }, 6000);
+      return;
+    }
+    localStorage.setItem(MIDI_DEVICE_KEY, device);
+    const unNote = await events.onMidiNote(onMidiNote);
+    const unStatus = await events.onMidiStatus((s) => {
+      if (!s.connected) showToast({ message: t("MIDI 设备已断开，跟随暂停") }, 6000);
+    });
+    followUnlistenRef.current = () => {
+      unNote();
+      unStatus();
+    };
+    setFollowOn(true);
+  };
+
+  const changeFollowScope = (scope: FollowScope) => {
+    setFollowScope(scope);
+    if (followOn && scoreModelRef.current) buildFollowAligner(scoreModelRef.current, scope, followStrict);
+  };
+  const changeFollowStrict = (mode: "loose" | "strict") => {
+    setFollowStrict(mode);
+    if (followOn && scoreModelRef.current) buildFollowAligner(scoreModelRef.current, followScope, mode);
+  };
+  const changeMidiDevice = async (device: string) => {
+    setMidiDevice(device);
+    if (device) localStorage.setItem(MIDI_DEVICE_KEY, device);
+    if (followOn && device) {
+      try {
+        await api.startMidiListener(device);
+      } catch (e) {
+        showToast({ message: String(e) }, 6000);
+      }
+    }
+  };
+
+  const followReanchor = (beat: model.Beat) => {
+    const aligner = followAlignerRef.current;
+    if (!aligner) return;
+    aligner.resetToBar(beat.voice.bar.index);
+    const step = aligner.currentStep();
+    setFollowBeat(step?.beat ?? beat);
+    setFollowStatus(aligner.status());
+  };
+
+  // 卸载时停 MIDI 监听（谱面重载走 onScoreLoaded 重建，不动监听）
+  useEffect(
+    () => () => {
+      followUnlistenRef.current?.();
+      if (midiClusterTimerRef.current !== undefined) window.clearTimeout(midiClusterTimerRef.current);
+      api.stopMidiListener().catch(() => {});
+    },
+    [],
+  );
+
+  // 跟随练习同样计入练习时长（无速度概念，不记 bpm）
+  const followSecondsRef = useRef(0);
+  useEffect(() => {
+    if (!followOn) return;
+    const t = window.setInterval(() => {
+      followSecondsRef.current += 5;
+      if (followSecondsRef.current >= 30) {
+        api.add_practice_time(scoreId, followSecondsRef.current).catch(() => {});
+        followSecondsRef.current = 0;
+      }
+    }, 5000);
+    return () => {
+      window.clearInterval(t);
+      if (followSecondsRef.current >= 5) {
+        api.add_practice_time(scoreId, followSecondsRef.current).catch(() => {});
+        followSecondsRef.current = 0;
+      }
+    };
+  }, [followOn, scoreId]);
+
 
   const saveMeta = useMutation({
     mutationFn: async () => {
@@ -1024,6 +1198,8 @@ ${body}
               night={night}
               loopActive={loopActive}
               follow={follow}
+              followBeat={followOn ? followBeat : null}
+              followReanchor={followOn ? followReanchor : undefined}
               onReady={(a) => {
                 atApiRef.current = a;
                 setAtApi(a);
@@ -1032,6 +1208,10 @@ ${body}
                 onScoreLoaded: (score, trackInfos) => {
                   scoreModelRef.current = score;
                   setTracks(trackInfos.map(({ name, track }) => ({ track, name, muted: false })));
+                  // 跟随模式开着时谱面重载：旧 model.Beat 全部失效，重建对齐器
+                  if (followOn && followAlignerRef.current) {
+                    buildFollowAligner(score, followScope, followStrict);
+                  }
                   // 恢复练习状态（A-B 按 endTick 校验：重新识别后 tick 失效则跳过）
                   const p = practiceRef.current;
                   const a = atApiRef.current;
@@ -1382,6 +1562,16 @@ ${body}
           }
           onPractice={schedulePractice}
           baseTempo={scoreModelRef.current?.tempo}
+          followOn={followOn}
+          followStatus={followStatus}
+          followScope={followScope}
+          followStrict={followStrict}
+          midiDevice={midiDevice}
+          staffCount={staffCount}
+          onToggleFollow={() => void toggleFollow()}
+          onFollowScopeChange={changeFollowScope}
+          onFollowStrictChange={changeFollowStrict}
+          onMidiDeviceChange={(d) => void changeMidiDevice(d)}
           initialTargetBpm={practice.data?.targetBpm}
           onActiveSegmentChange={onActiveSegmentChange}
           onToggleMute={(track) => {

@@ -292,6 +292,22 @@ button {
 .at-viewer.at-loop .at-cursor-beat {
   background: var(--cursor-beat-loop);
 }
+/* 跟随练习光标：MIDI 对齐到的当前拍，金色系（与播放光标的墨绿区分开）。
+   这是自绘 overlay（left/top 定位，不走 alphaTab 的 transform:scale 机制），
+   可以安全用圆角；pointer-events:none 让点击穿透到重锚定处理 */
+.at-viewer .at-follow-cursor {
+  position: absolute;
+  background: rgba(213, 184, 92, 0.35);
+  outline: 1.5px solid rgba(176, 141, 42, 0.55);
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 5;
+  transition: left 120ms ease-out, top 120ms ease-out;
+}
+.night .at-viewer .at-follow-cursor {
+  background: rgba(213, 184, 92, 0.22);
+  outline-color: rgba(213, 184, 92, 0.5);
+}
 .at-viewer svg {
   display: block;
   margin: 0 auto;

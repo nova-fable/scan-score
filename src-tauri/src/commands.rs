@@ -773,6 +773,30 @@ pub fn set_setting(key: String, value: String, state: Ctx) -> Result<(), String>
     state.db.set_setting(&key, &value).map_err(err)
 }
 
+// ---- 跟随练习：MIDI 输入 ----
+
+/// 枚举系统当前可见的 MIDI 输入设备（蓝牙键盘经系统配对后即为普通端口）
+#[tauri::command]
+pub fn list_midi_inputs() -> Vec<String> {
+    crate::midi::MidiListener::list_ports()
+}
+
+/// 连接指定 MIDI 输入设备，note-on 事件经 midi://note 转发前端
+#[tauri::command]
+pub async fn start_midi_listener(device: String, state: Ctx<'_>) -> Result<(), String> {
+    let midi = Arc::clone(&state.midi);
+    let handle = state.app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || midi.start(&device, handle))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+pub fn stop_midi_listener(state: Ctx) -> Result<(), String> {
+    state.midi.stop();
+    Ok(())
+}
+
 /// 拉取 VLM 平台的模型列表（OpenAI 兼容 GET /models）
 #[tauri::command]
 pub async fn fetch_vlm_models(api_base: String, api_key: String) -> Result<Vec<String>, String> {

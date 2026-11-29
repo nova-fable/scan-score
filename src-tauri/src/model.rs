@@ -93,6 +93,24 @@ pub struct OmrDoneEvent {
     pub error: Option<String>,
 }
 
+/// MIDI note-on 事件（跟随练习模式；note-off 不转发）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiNoteEvent {
+    pub pitch: i32,
+    pub velocity: i32,
+    /// midir 单调时间戳（微秒）
+    pub ts: u64,
+}
+
+/// MIDI 连接状态事件（设备拔出/断电时告知前端）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiStatusEvent {
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
 /// 每首曲子的练习状态（跨会话恢复：速度/音量/循环/布局/缩放/A-B 区间/节拍器/预备拍）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

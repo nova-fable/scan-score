@@ -135,6 +135,19 @@ export interface TempoStatRow {
   targetBpm: number | null;
 }
 
+/// MIDI note-on 事件（跟随练习模式）
+export interface MidiNoteEvent {
+  pitch: number;
+  velocity: number;
+  ts: number;
+}
+
+/// MIDI 连接状态事件（设备拔出/断电）
+export interface MidiStatusEvent {
+  connected: boolean;
+  error: string | null;
+}
+
 /// 歌单
 export interface Playlist {
   id: string;
@@ -234,6 +247,10 @@ export const api = {
   list_tempo_stats: () => invoke<TempoStatRow[]>("list_tempo_stats"),
   set_segment_target: (id: string, bpm: number | null) =>
     invoke<void>("set_segment_target", { id, bpm }),
+  listMidiInputs: () => invoke<string[]>("list_midi_inputs"),
+  startMidiListener: (device: string) =>
+    invoke<void>("start_midi_listener", { device }),
+  stopMidiListener: () => invoke<void>("stop_midi_listener"),
   pickSavePath: (fileName: string, ext: string) =>
     invoke<string | null>("pick_save_path", { fileName, ext }),
   writeExportBytes: (path: string, bytes: Uint8Array) =>
@@ -247,6 +264,10 @@ export const events = {
     listen<OmrProgressEvent>("omr://progress", (ev) => cb(ev.payload)),
   onOmrDone: (cb: (e: OmrDoneEvent) => void): Promise<UnlistenFn> =>
     listen<OmrDoneEvent>("omr://done", (ev) => cb(ev.payload)),
+  onMidiNote: (cb: (e: MidiNoteEvent) => void): Promise<UnlistenFn> =>
+    listen<MidiNoteEvent>("midi://note", (ev) => cb(ev.payload)),
+  onMidiStatus: (cb: (e: MidiStatusEvent) => void): Promise<UnlistenFn> =>
+    listen<MidiStatusEvent>("midi://status", (ev) => cb(ev.payload)),
 };
 
 /// 把曲库内文件读成 Uint8Array（alphaTab 加载用）

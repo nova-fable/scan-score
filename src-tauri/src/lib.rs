@@ -2,6 +2,7 @@ pub mod backup;
 pub mod commands;
 pub mod db;
 pub mod import;
+pub mod midi;
 pub mod model;
 pub mod mxl;
 pub mod omr;
@@ -72,6 +73,7 @@ pub fn run() {
                 resource_dir,
                 app_handle: app.handle().clone(),
                 queue: Arc::new(OmrQueue::new()),
+                midi: Arc::new(midi::MidiListener::new()),
             });
 
             // 启动识别任务 worker
@@ -85,6 +87,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::pick_import_files,
             commands::pick_import_folder,
+            commands::list_midi_inputs,
+            commands::start_midi_listener,
+            commands::stop_midi_listener,
             commands::list_folder_scores,
             commands::import_files,
             commands::import_clipboard_image,
