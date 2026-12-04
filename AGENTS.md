@@ -76,6 +76,8 @@
 - Audiveris 的 `-playlist` 是把每张图当**独立乐章**（导出多个 .mxl、小节各自编号）——想"多张图连成一首"要用图片纵向拼接（`import.rs::concat_images`），别用 playlist
 - **多乐章产出不能取 `produced.first()`**：目录遍历顺序不可靠。多页 PDF 也会被拆成多个 `.mxl`（`original.mvt1.mxl` / `mvt2…`）——实测 4 页 Für Elise 拆成 mvt1（76 小节，真曲）+ mvt2（5 小节残片，连拍号都没识别出来），拿到残片就是"识别没内容、播放只有几小节"。现按"小节数 → 音符数"挑内容最多的（`mxl::count_measures`），日志里写明产出几个、选了哪个
 - **速度可能只以 `<words>72</words>` 形式存在**：Audiveris 认出了数字却没生成 `<metronome>`/`<sound tempo>`，alphaTab 就用默认 120 BPM（实测谱面 ♩=72 → 播放快 1.67 倍，`endTime` 57000ms vs 95000ms）。`musicxml.ts::ensureTempo` 在加载时把开头两小节里的纯数字速度文字补成 `<sound tempo>`，并删掉原文字（否则谱面上会多画一个孤零零的 "72"）。数字来自谱面本身，不是猜的；这条在前端做，存量谱子不用重新识别
+- **超大画布 PDF 会被 `Too large image` 整本拒收**：Audiveris 固定按 300DPI 渲染 PDF（`ImageLoading.pdfResolution` 常量），页面 MediaBox 大（实测 2279×3401pt ≈ 80×120cm 扫描件）时渲染出 1.35 亿像素，超过 `LoadStep.maxPixelCount`（默认 2000 万）→ 每页 `flagged as invalid` → `Sheet removed` → 正常退出但零产出（错误是 "Audiveris 未能导出"，日志尾部才有真相）。对策：`omr.rs::pdf_render_dpi` 按 `pdf::page_sizes`（扫 MediaBox，平台兜底）反算放得下的最高 DPI，经 `-constant org.audiveris.omr.image.ImageLoading.pdfResolution=<dpi>` 下发（用户在设置里手填过 `pdfResolution` 则不覆盖）；图片输入同理走 `prepare_input` 等比缩到 `PIXEL_BUDGET`。降 DPI 不会踩"分辨率太低"：该 PDF 114DPI 时间距≈31px，远高于 12px 下限
+- **识别进度不能按「日志里出现 Sheet」一刀切 50%**：引擎每页要跑约 20 个 `StepMonitoring ... | STEP`，5 页 PDF 实测 5-7 分钟，一刀切会让进度条从第一行页日志起就停在 50%（用户以为卡死，实测任务其实在正常跑）。现在 `run_batch` 接收总页数（`pdf::page_count`，图片=1），按行首 `[book#N]` + 步骤名换算 5%→90%，导出 95%；页数未知按每页 15% 渐进。另外 stdout 日志要逐行 flush（BufWriter 会攒到任务结束才落盘），**stderr 必须与 stdout 同时排空**——否则引擎往 stderr 写满管道缓冲时会阻塞在写操作上，那才是真卡死
 
 ## 图像处理（macOS 内置工具，零外部依赖）
 

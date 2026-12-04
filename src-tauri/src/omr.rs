@@ -195,8 +195,10 @@ pub fn build_args(inputs: &[PathBuf], out_dir: &Path, extra_args: &[String]) -> 
     args
 }
 
-/// 识别输入预处理：低分辨率图片自动放大（Audiveris 要求谱线间距 ≥ 约12px，300DPI 最优）。
-/// PDF 不处理（内部自带矢量信息）。放大失败时静默回退原图。
+/// 识别输入预处理：低分辨率图片自动放大（Audiveris 要求谱线间距 ≥ 约12px，300DPI 最优），
+/// 超大图片等比缩小（Audiveris `LoadStep.maxPixelCount` 默认 2000 万像素，超过整页拒收）。
+/// PDF 不在这里处理（渲染 DPI 由 `pdf_render_dpi` 经 `-constant` 下发）。
+/// 放大/缩小失败时静默回退原图。
 pub fn prepare_input(input: &Path, target_width: u32) -> PathBuf {
     const MIN_WIDTH: u32 = 1600;
     const DEFAULT_TARGET_WIDTH: u32 = 2400;
@@ -210,18 +212,25 @@ pub fn prepare_input(input: &Path, target_width: u32) -> PathBuf {
     }
     let dims = image::image_dimensions(input);
     match dims {
+        Ok((w, h)) if (w as u64) * (h as u64) > PIXEL_BUDGET => {
+            // 超大图：等比缩到像素预算内，否则 LoadStep 直接判 invalid（Too large image）
+            let pixels = (w as u64) * (h as u64);
+            let scaled_w = ((w as f64) * (PIXEL_BUDGET as f64 / pixels as f64).sqrt())
+                .floor()
+                .max(1.0) as u32;
+            if sips_resample(input, scaled_w, &input.with_extension("downscaled.png")) {
+                log::info!(
+                    "识别输入 {w}x{h}（{pixels} 像素）超过引擎 {PIXEL_BUDGET} 上限，已等比缩至宽 {scaled_w}px"
+                );
+                input.with_extension("downscaled.png")
+            } else {
+                log::warn!("图片缩小失败，用原图识别");
+                input.to_path_buf()
+            }
+        }
         Ok((w, _)) if w < MIN_WIDTH => {
             let upscaled = input.with_extension("upscaled.png");
-            let ok = std::process::Command::new("sips")
-                .arg("--resampleWidth")
-                .arg(target_width.to_string())
-                .arg(input)
-                .arg("--out")
-                .arg(&upscaled)
-                .output()
-                .map(|o| o.status.success() && upscaled.exists())
-                .unwrap_or(false);
-            if ok {
+            if sips_resample(input, target_width, &upscaled) {
                 log::info!("识别输入分辨率 {w}px 偏低，已放大至 {target_width}px");
                 upscaled
             } else {
@@ -233,8 +242,102 @@ pub fn prepare_input(input: &Path, target_width: u32) -> PathBuf {
     }
 }
 
+/// sips 等比重采样到指定宽度（保持宽高比），成功返回 true
+fn sips_resample(input: &Path, width: u32, out: &Path) -> bool {
+    std::process::Command::new("sips")
+        .arg("--resampleWidth")
+        .arg(width.to_string())
+        .arg(input)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .map(|o| o.status.success() && out.exists())
+        .unwrap_or(false)
+}
+
+/// Audiveris `LoadStep.maxPixelCount` 默认 20,000,000（超过整页拒收），
+/// 留 2.5% 余量防 PDFBox 渲染尺寸取整越界。
+pub const PIXEL_BUDGET: u64 = 19_500_000;
+
+/// Audiveris 对 PDF 的默认渲染 DPI（`ImageLoading.pdfResolution` 常量，实测 5.11.0 = 300）
+const DEFAULT_PDF_DPI: f64 = 300.0;
+
+/// 由 PDF 页面尺寸（单位 pt）反算应下发给引擎的渲染 DPI。
+///
+/// 页面在默认 300DPI 下渲染不超像素预算时返回 None（保持引擎默认，不改变现有行为）；
+/// 超预算时返回能放下的最高 DPI（≥1）。DPI 是全局常量，按最大页算，保证每页都过检。
+/// 根因：超大画布 PDF（如 80×120cm 扫描件）在 300DPI 下渲染出上亿像素，
+/// 每页都被 `Too large image` 拒收 → `Sheet removed` → 无产出。
+pub fn pdf_render_dpi(sizes: &[(f64, f64)]) -> Option<u32> {
+    let area = sizes.iter().map(|(w, h)| w * h).fold(0.0f64, f64::max);
+    if area <= 0.0 {
+        return None;
+    }
+    if area * (DEFAULT_PDF_DPI / 72.0).powi(2) <= PIXEL_BUDGET as f64 {
+        return None;
+    }
+    let dpi = 72.0 * (PIXEL_BUDGET as f64 / area).sqrt();
+    Some((dpi.floor().max(1.0)) as u32)
+}
+
+/// Audiveris 单页处理的步骤顺序（`StepMonitoring` 日志里的步骤名）。
+/// 每完成一步引擎都会打印 `StepMonitoring 98 | STEP`，据此把进度细分到单页内部；
+/// `PAGE` 是最后一步，之后只剩存盘。
+const SHEET_STEPS: &[&str] = &[
+    "LOAD",
+    "BINARY",
+    "SCALE",
+    "GRID",
+    "HEADERS",
+    "STEM_SEEDS",
+    "BEAMS",
+    "LEDGERS",
+    "HEADS",
+    "STEMS",
+    "REDUCTION",
+    "CUE_BEAMS",
+    "TEXTS",
+    "MEASURES",
+    "CHORDS",
+    "CURVES",
+    "SYMBOLS",
+    "LINKS",
+    "RHYTHMS",
+    "PAGE",
+];
+
+/// 从引擎日志行解析 sheet 序号（1 起）。日志行带 `[<book>#<n>]` 前缀。
+fn parse_sheet_number(line: &str) -> Option<usize> {
+    let head = &line[..line.find(']')?];
+    let digits = &head[head.rfind('#')? + 1..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// 从 `StepMonitoring ... | STEP` 行解析步骤下标；非步骤行返回 None。
+fn parse_sheet_step(line: &str) -> Option<usize> {
+    let rest = line.split_once("StepMonitoring")?.1;
+    let step = rest.rsplit('|').next()?.trim();
+    SHEET_STEPS.iter().position(|s| *s == step)
+}
+
+/// 由「第几页 + 页内第几步」换算总进度：启动 5% → 最后一页 PAGE 90% → 导出 95% → 完成 100%。
+///
+/// `total_sheets == 0` 表示页数未知（平台拿不到 PDF 页数），按每页 15% 渐进、封顶 85%。
+fn sheet_progress_percent(sheet: usize, step: usize, total_sheets: usize) -> i64 {
+    let frac = (step + 1) as f64 / SHEET_STEPS.len() as f64;
+    if total_sheets == 0 {
+        return (5.0 + ((sheet.saturating_sub(1)) as f64 + frac) * 15.0).min(85.0) as i64;
+    }
+    let overall = ((sheet.saturating_sub(1)) as f64 + frac) / total_sheets as f64;
+    (5.0 + overall.clamp(0.0, 1.0) * 85.0).round() as i64
+}
+
 /// 单次批处理执行：流式读取 stdout，回调进度；可取消（SIGTERM 子进程）。
-/// 引擎输出全文写入 log_path（供 UI 查看）。
+/// 引擎输出全文写入 log_path（供 UI 查看），逐行 flush 便于识别中实时查看。
+/// `total_sheets` 是预期页数（0 = 未知），用于把"第几页"换算成百分比。
 /// 返回本次运行产出的 .mxl 文件列表（按 mtime ≥ 运行开始判定，兼容重跑覆盖同名文件的场景）。
 pub fn run_batch(
     engine: &EngineConfig,
@@ -243,6 +346,7 @@ pub fn run_batch(
     cancel: Arc<CancelState>,
     log_path: &Path,
     extra_args: &[String],
+    total_sheets: usize,
     on_progress: impl Fn(i64, &str) + Send + 'static,
 ) -> Result<Vec<PathBuf>, OmrError> {
     for input in inputs {
@@ -253,7 +357,8 @@ pub fn run_batch(
     let _ = std::fs::create_dir_all(out_dir);
     let run_started = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
     let log_file = std::fs::File::create(log_path)?;
-    let log_writer = std::io::BufWriter::new(log_file);
+    // 逐行 flush：BufWriter 要等 run_batch 结束才落盘，识别中查看日志会一直看不到新内容
+    let log_writer = std::io::LineWriter::new(log_file);
     let log_shared = Arc::new(Mutex::new(log_writer));
 
     // 引擎日志尾部环形缓冲（失败时附到错误信息里）
@@ -285,58 +390,69 @@ pub fn run_batch(
     // watcher: flag 置位后杀进程；进程自然退出后自行结束
     {
         let cancel_w = Arc::clone(&cancel);
-        thread::spawn(move || loop {
-            if cancel_w.flag.load(Ordering::SeqCst) {
-                if let Some(pid) = *cancel_w.pid.lock().unwrap() {
-                    proc::terminate(pid);
+        thread::spawn(move || {
+            loop {
+                if cancel_w.flag.load(Ordering::SeqCst) {
+                    if let Some(pid) = *cancel_w.pid.lock().unwrap() {
+                        proc::terminate(pid);
+                    }
+                    break;
                 }
-                break;
+                if !cancel_w.is_alive() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
             }
-            if !cancel_w.is_alive() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(150));
         });
     }
 
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let log_out = Arc::clone(&log_shared);
+    let log_err = Arc::clone(&log_shared);
     let tail_out = Arc::clone(&log_tail);
-    let reader = thread::spawn(move || {
+    let tail_err = Arc::clone(&log_tail);
+
+    let out_reader = thread::spawn(move || {
+        let mut last_progress = 0i64;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            {
-                if let Ok(mut w) = log_shared.lock() {
-                    use std::io::Write;
-                    let _ = writeln!(w, "{line}");
-                }
+            if let Ok(mut w) = log_out.lock() {
+                use std::io::Write;
+                let _ = writeln!(w, "{line}");
             }
             push_tail(line.clone(), &tail_out);
-            // 粗粒度进度：处理中的步骤日志 → 50；导出 → 95
-            let progress = if line.contains("Exporting") || line.contains("Exported") {
-                95
-            } else if line.contains("Sheet") {
-                50
+            // 进度按「页序号 + 页内步骤」推进；导出 → 95，完成由任务层补 100。
+            let pct = if line.contains("Exporting") || line.contains("Exported") {
+                Some(95)
             } else {
-                0
+                parse_sheet_number(&line)
+                    .zip(parse_sheet_step(&line))
+                    .map(|(sheet, step)| sheet_progress_percent(sheet, step, total_sheets))
             };
-            if progress > 0 {
-                on_progress(progress, &line);
+            if let Some(p) = pct {
+                // 只增不减：跨页/取整时偶尔回退，夹住即可；只在步骤行上报，避免刷库
+                last_progress = last_progress.max(p);
+                on_progress(last_progress, &line);
             }
         }
+    });
+
+    // stderr 必须与 stdout 同时排空：否则引擎写满 stderr 管道缓冲后会阻塞在写操作上
+    // （表现为识别永久停住），尤其在引擎打大段错误栈时。
+    let err_reader = thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             log::warn!("[audiveris:err] {line}");
-            {
-                if let Ok(mut w) = log_shared.lock() {
-                    use std::io::Write;
-                    let _ = writeln!(w, "[stderr] {line}");
-                }
+            if let Ok(mut w) = log_err.lock() {
+                use std::io::Write;
+                let _ = writeln!(w, "[stderr] {line}");
             }
-            push_tail(line, &tail_out);
+            push_tail(line, &tail_err);
         }
     });
 
     let status = child.wait()?;
-    let _ = reader.join();
+    let _ = out_reader.join();
+    let _ = err_reader.join();
 
     if !status.success() {
         let tail = tail_for_err(&log_tail);
@@ -435,17 +551,22 @@ impl OmrQueue {
 
     /// 启动常驻 worker 线程
     pub fn spawn_worker(self: Arc<Self>, state: Arc<AppState>) {
-        thread::spawn(move || loop {
-            let guard = self.signal.lock().unwrap();
-            let _ = self.cond.wait_timeout(guard, Duration::from_secs(15)).unwrap();
-
+        thread::spawn(move || {
             loop {
-                match run_next_job(&state) {
-                    Ok(true) => continue, // 处理完一个，继续下一个
-                    Ok(false) => break,   // 队列空
-                    Err(e) => {
-                        log::error!("识别任务执行失败: {e}");
-                        break;
+                let guard = self.signal.lock().unwrap();
+                let _ = self
+                    .cond
+                    .wait_timeout(guard, Duration::from_secs(15))
+                    .unwrap();
+
+                loop {
+                    match run_next_job(&state) {
+                        Ok(true) => continue, // 处理完一个，继续下一个
+                        Ok(false) => break,   // 队列空
+                        Err(e) => {
+                            log::error!("识别任务执行失败: {e}");
+                            break;
+                        }
                     }
                 }
             }
@@ -511,12 +632,7 @@ fn execute_job(
     cancel: Arc<CancelState>,
 ) -> Result<PathBuf, OmrError> {
     let engine = resolve_engine(state)?;
-    let raw_input = PathBuf::from(
-        score
-            .original_path
-            .as_ref()
-            .ok_or(OmrError::InputMissing)?,
-    );
+    let raw_input = PathBuf::from(score.original_path.as_ref().ok_or(OmrError::InputMissing)?);
     let out_dir = state.data_dir.join("scores").join(&score.id);
     let log_path = out_dir.join(format!("job-{}.log", job.id));
 
@@ -538,20 +654,44 @@ fn execute_job(
         .flatten()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2400);
-    let extra_args: Vec<String> = state
+    let mut extra_args: Vec<String> = state
         .db
         .get_setting("audiveris_args")
         .ok()
         .flatten()
-        .map(|v| {
-            v.split_whitespace()
-                .map(|s| s.to_string())
-                .collect()
-        })
+        .map(|v| v.split_whitespace().map(|s| s.to_string()).collect())
         .unwrap_or_default();
+
+    // 超大画布 PDF：按页面尺寸下调渲染 DPI，避免300DPI 渲染超像素上限被整页拒收
+    if is_pdf && !extra_args.iter().any(|a| a.contains("pdfResolution")) {
+        let sizes = crate::pdf::page_sizes(&raw_input);
+        if let Some(dpi) = pdf_render_dpi(&sizes) {
+            log::info!(
+                "PDF 页面最大 {:?}pt，300DPI 渲染超 {PIXEL_BUDGET} 像素上限，渲染 DPI 调整为 {dpi}",
+                sizes
+                    .iter()
+                    .copied()
+                    .reduce(|a, b| if a.0 * a.1 >= b.0 * b.1 { a } else { b })
+            );
+            extra_args.push("-constant".into());
+            extra_args.push(format!(
+                "org.audiveris.omr.image.ImageLoading.pdfResolution={dpi}"
+            ));
+        }
+    }
 
     // 低分辨率图片自动放大后再送识别
     let input = prepare_input(&raw_input, upscale_width);
+
+    // 进度换算需要总页数：PDF 用系统页数（拿不到时传 0，进度改为渐进式），单张图片就是 1 页
+    let total_sheets = if is_pdf {
+        crate::pdf::page_count(&raw_input)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(0)
+    } else {
+        1
+    };
 
     let db = Arc::clone(&state.db);
     let app = state.app_handle.clone();
@@ -567,23 +707,25 @@ fn execute_job(
         cancel,
         &log_path,
         &extra_args,
+        total_sheets,
         move |progress, line| {
-        log::info!("[audiveris] {line}");
-        let _ = db.update_job(&job_id, "running", progress, Some(line));
-        let _ = app.emit(
-            "omr://progress",
-            OmrProgressEvent {
-                job_id: job_id.clone(),
-                score_id: score_id.clone(),
-                state: "running".into(),
-                progress,
-                message: Some(line.to_string()),
-            },
-        );
-        if queue.is_cancel_requested(&job_id) {
-            cancel_for_cb.cancel();
-        }
-    })?;
+            log::info!("[audiveris] {line}");
+            let _ = db.update_job(&job_id, "running", progress, Some(line));
+            let _ = app.emit(
+                "omr://progress",
+                OmrProgressEvent {
+                    job_id: job_id.clone(),
+                    score_id: score_id.clone(),
+                    state: "running".into(),
+                    progress,
+                    message: Some(line.to_string()),
+                },
+            );
+            if queue.is_cancel_requested(&job_id) {
+                cancel_for_cb.cancel();
+            }
+        },
+    )?;
 
     // 多乐章：Audiveris 会把多页 PDF 拆成多个 .mxl（original.mvt1.mxl / original.mvt2.mxl…），
     // 目录遍历顺序不可靠——实测取到过只有 5 小节的残片，表现为"识别没内容、播放只有几小节"。
@@ -620,7 +762,11 @@ fn execute_job(
         return execute_tab_via_ai(state, job, score, &raw_input, &out_dir, &log_path);
     }
 
-    let instrument = if meta.part_count <= 1 { "piano" } else { "other" };
+    let instrument = if meta.part_count <= 1 {
+        "piano"
+    } else {
+        "other"
+    };
 
     state.db.update_score_recognition(
         &score.id,
@@ -704,7 +850,13 @@ fn execute_tab_via_ai(
     }
 }
 
-fn emit_progress(state: &Arc<AppState>, job: &Job, state_name: &str, progress: i64, message: Option<&str>) {
+fn emit_progress(
+    state: &Arc<AppState>,
+    job: &Job,
+    state_name: &str,
+    progress: i64,
+    message: Option<&str>,
+) {
     let _ = state.app_handle.emit(
         "omr://progress",
         OmrProgressEvent {
@@ -717,7 +869,13 @@ fn emit_progress(state: &Arc<AppState>, job: &Job, state_name: &str, progress: i
     );
 }
 
-fn emit_done(state: &Arc<AppState>, job: &Job, ok: bool, score: Option<Score>, error: Option<String>) {
+fn emit_done(
+    state: &Arc<AppState>,
+    job: &Job,
+    ok: bool,
+    score: Option<Score>,
+    error: Option<String>,
+) {
     let _ = state.app_handle.emit(
         "omr://done",
         OmrDoneEvent {
@@ -728,4 +886,82 @@ fn emit_done(state: &Arc<AppState>, job: &Job, ok: bool, score: Option<Score>, e
             error,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_dpi_none_when_within_budget() {
+        // 普通 A4（595x842pt）在 300DPI 下约 870 万像素，不超限 → 保持默认
+        assert_eq!(pdf_render_dpi(&[(595.28, 841.89)]), None);
+        assert_eq!(pdf_render_dpi(&[]), None);
+        assert_eq!(pdf_render_dpi(&[(0.0, 0.0)]), None);
+    }
+
+    #[test]
+    fn pdf_dpi_reduced_for_oversized_page() {
+        // 用户实际报错的 PDF：2279x3401pt，300DPI 渲染 1.35 亿像素
+        let dpi = pdf_render_dpi(&[(2279.06, 3401.57)]).expect("超限页应给出降级 DPI");
+        assert!(dpi > 0 && dpi < 300, "DPI 应在 (0,300): {dpi}");
+        // 降级后渲染像素必须落回预算内（留渲染取整余量）
+        let px = 2279.06 * dpi as f64 / 72.0 * (3401.57 * dpi as f64 / 72.0);
+        assert!(px <= PIXEL_BUDGET as f64, "降级后 {px} 仍超预算");
+        // 且不能降得过头（不低于预算的 90%，避免无谓损失分辨率）
+        assert!(px >= PIXEL_BUDGET as f64 * 0.9, "降级过猛: {px}");
+    }
+
+    #[test]
+    fn dpi_uses_largest_page() {
+        // 混合尺寸：按最大页算，保证最大的那页也过检
+        let dpi = pdf_render_dpi(&[(595.28, 841.89), (2279.06, 3401.57)]).expect("含超限页应降级");
+        let max_px = 2279.06 * dpi as f64 / 72.0 * (3401.57 * dpi as f64 / 72.0);
+        assert!(max_px <= PIXEL_BUDGET as f64);
+        // 普通页在该 DPI 下同样过检
+        let small_px = 595.28 * dpi as f64 / 72.0 * (841.89 * dpi as f64 / 72.0);
+        assert!(small_px <= PIXEL_BUDGET as f64);
+    }
+
+    #[test]
+    fn parses_sheet_and_step_from_real_log_lines() {
+        // 用户实际日志（5 页 PDF，第 4 页正在跑 HEADS 时 UI 卡在 50%）
+        let load = "INFO  [original#4]                 SheetStub 1278 | Loaded image #4 3608x5385 from /x.pdf";
+        assert_eq!(parse_sheet_number(load), Some(4));
+        assert_eq!(parse_sheet_step(load), None, "非 StepMonitoring 行不算步骤");
+
+        let heads = "INFO  [original#4]            StepMonitoring 98   | HEADS";
+        assert_eq!(parse_sheet_number(heads), Some(4));
+        assert_eq!(parse_sheet_step(heads), Some(8));
+
+        let page = "INFO  [original#5]            StepMonitoring 98   | PAGE";
+        assert_eq!(parse_sheet_step(page), Some(SHEET_STEPS.len() - 1));
+
+        assert_eq!(parse_sheet_number("no prefix at all"), None);
+        assert_eq!(parse_sheet_step("ordinary message | PAGE"), None);
+    }
+
+    #[test]
+    fn progress_tracks_page_and_step() {
+        // 5 页 PDF：第 4 页 HEADS 时应约 64%，而不是固定 50%
+        let at_heads = sheet_progress_percent(4, 8, 5);
+        assert!(
+            (60..70).contains(&at_heads),
+            "第 4/5 页 HEADS 进度应约 64%: {at_heads}"
+        );
+        // 起点 / 最后一页最后一步 / 单调
+        assert_eq!(sheet_progress_percent(1, 0, 5), 6);
+        assert_eq!(sheet_progress_percent(5, SHEET_STEPS.len() - 1, 5), 90);
+        let seq: Vec<i64> = (1..=5)
+            .flat_map(|s| (0..SHEET_STEPS.len()).map(move |i| sheet_progress_percent(s, i, 5)))
+            .collect();
+        assert!(
+            seq.windows(2).all(|w| w[0] <= w[1]),
+            "进度不应回退: {seq:?}"
+        );
+        // 页数未知时仍有推进，且封顶 85%
+        assert_eq!(sheet_progress_percent(1, 0, 0), 5);
+        assert!(sheet_progress_percent(3, 10, 0) > sheet_progress_percent(2, 10, 0));
+        assert!(sheet_progress_percent(50, 19, 0) <= 85);
+    }
 }

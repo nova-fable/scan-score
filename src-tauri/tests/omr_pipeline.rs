@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use scan_score_lib::mxl;
-use scan_score_lib::omr::{run_batch, CancelState, EngineConfig};
+use scan_score_lib::omr::{CancelState, EngineConfig, run_batch};
 
 fn engine() -> Option<EngineConfig> {
     let candidates = [
@@ -38,8 +38,17 @@ fn test_full_recognition_pipeline() {
 
     let cancel = CancelState::new();
     let log_path = out_dir.join("test.log");
-    let produced = run_batch(&engine, &[input], &out_dir, cancel, &log_path, &[], |_, _| {})
-        .expect("识别失败");
+    let produced = run_batch(
+        &engine,
+        &[input],
+        &out_dir,
+        cancel,
+        &log_path,
+        &[],
+        1,
+        |_, _| {},
+    )
+    .expect("识别失败");
 
     assert!(!produced.is_empty(), "未产出 .mxl");
 
