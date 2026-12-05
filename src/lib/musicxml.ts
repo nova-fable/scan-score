@@ -98,8 +98,8 @@ function offsetStaff(el: Element, offset: number, doc: Document, defaultStaff: b
 /// 小节时值修正（不删任何音符）。OMR 常把三连音组识别成三个普通音：Moonlight 第 7 小节高声部
 /// 前 9 个三连音八分（各 2 tick）后面跟 3 个普通八分（各 3 tick），合计 27 tick，超出 4/4 的 24。
 /// 这组应是三连音：同样三个音、时值 ×2/3 并标 time-modification 3:2，正好少 d tick。
-/// 按顺序还原，超出量够用才还原；优先拍首对齐的组，不够再补其余组。休止符可截到小节线（不是音符）。
-/// 仍超出的部分原样保留——宁可留着超量也不删音。
+/// 按顺序还原，超出量够用才还原；优先拍首对齐的组，不够再补其余组。
+/// 仍超出的部分（包括休止符）原样保留——宁可留着超量也不删音、不动休止。
 type Ev = { els: Element[]; key: string; on: number; dur: number; nd: number; tm: boolean; rest: boolean };
 
 function setDuration(el: Element, value: number) {
@@ -172,11 +172,6 @@ function fitMeasure(measure: Element, div: number, exp: number): boolean {
     };
     retuplet(true);
     retuplet(false);
-
-    evs.forEach((e, i) => {
-      const on = e.on - red(i);
-      if (e.rest && on < exp && on + e.nd > exp) e.nd = exp - on;
-    });
   }
 
   let changed = false;
