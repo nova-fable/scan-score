@@ -44,16 +44,17 @@ export function divisionsTimeline(part: Element): number[] {
   return out;
 }
 
-/// 该小节第一段（第一个 <backup> 之前）的时值总和，用作回到小节线的 backup 距离
-function measureDuration(measure: Element): number {
-  let total = 0;
-  for (const c of Array.from(measure.children)) {
-    if (c.localName === "backup") break;
-    if (c.localName === "note" || c.localName === "forward") {
-      total += num(CHILD(c, "duration")[0]?.textContent);
-    }
+/// 小节内当前时间光标的位置（已写入内容的时间轴末端）：backup 回退、forward/音符前进，和弦音不前进。
+/// 合并时后续 part 要 backup 回到的正是这个位置，不能用它自己的时值（那和主 part 的实际长度可能对不上）
+function cursorEnd(measure: Element): number {
+  let c = 0;
+  for (const el of Array.from(measure.children)) {
+    const d = num(CHILD(el, "duration")[0]?.textContent);
+    if (el.localName === "backup") c -= d;
+    else if (el.localName === "forward") c += d;
+    else if (el.localName === "note" && !CHILD(el, "chord").length) c += d;
   }
-  return total;
+  return Math.max(0, c);
 }
 
 /// part 里除休止符外还有没有音符（纯休止的 part 是 OMR 造出来的空谱表）
@@ -92,6 +93,141 @@ function offsetStaff(el: Element, offset: number, doc: Document, defaultStaff: b
     return;
   }
   for (const s of staves) s.textContent = String(num(s.textContent) + offset);
+}
+
+/// 小节时值修正（不删任何音符）。OMR 常把三连音组识别成三个普通音：Moonlight 第 7 小节高声部
+/// 前 9 个三连音八分（各 2 tick）后面跟 3 个普通八分（各 3 tick），合计 27 tick，超出 4/4 的 24。
+/// 这组应是三连音：同样三个音、时值 ×2/3 并标 time-modification 3:2，正好少 d tick。
+/// 按顺序还原，超出量够用才还原；优先拍首对齐的组，不够再补其余组。
+/// 仍超出的部分（包括休止符）原样保留——宁可留着超量也不删音、不动休止。
+type Ev = { els: Element[]; key: string; on: number; dur: number; nd: number; tm: boolean; rest: boolean };
+
+function setDuration(el: Element, value: number) {
+  const d = CHILD(el, "duration")[0];
+  if (d) d.textContent = String(value);
+}
+
+function addTimeModification(el: Element) {
+  const tm = el.ownerDocument.createElement("time-modification");
+  for (const [name, v] of [["actual-notes", 3], ["normal-notes", 2]] as const) {
+    const n = el.ownerDocument.createElement(name);
+    n.textContent = String(v);
+    tm.appendChild(n);
+  }
+  const after = Array.from(el.children).find((c) =>
+    ["stem", "notehead", "notehead-text", "staff", "beam", "notations", "lyric", "play", "listen"].includes(c.localName ?? ""),
+  );
+  el.insertBefore(tm, after ?? null);
+}
+
+function fitMeasure(measure: Element, div: number, exp: number): boolean {
+  const events: Ev[] = [];
+  const origAfter = new Map<Element, number>();
+  let orig = 0;
+  let last: Ev | undefined;
+  for (const el of Array.from(measure.children)) {
+    const d = num(CHILD(el, "duration")[0]?.textContent);
+    if (el.localName === "backup" || el.localName === "forward") {
+      orig += el.localName === "forward" ? d : -d;
+      origAfter.set(el, orig);
+    } else if (el.localName === "note" && !CHILD(el, "grace").length) {
+      if (CHILD(el, "chord").length && last) last.els.push(el);
+      else {
+        const text = (tag: string) => CHILD(el, tag)[0]?.textContent ?? "1";
+        last = {
+          els: [el],
+          key: `${text("staff")}|${text("voice")}`,
+          on: orig,
+          dur: d,
+          nd: d,
+          tm: CHILD(el, "time-modification").length > 0,
+          rest: CHILD(el, "rest").length > 0,
+        };
+        events.push(last);
+        orig += d;
+      }
+    }
+  }
+
+  for (const key of new Set(events.map((e) => e.key))) {
+    const evs = events.filter((e) => e.key === key);
+    const E = Math.max(...evs.map((e) => e.on + e.dur)) - exp;
+    if (E <= 0) continue;
+    const red = (i: number) => evs.slice(0, i).reduce((s, e) => s + e.dur - e.nd, 0);
+
+    const retuplet = (aligned: boolean) => {
+      for (let i = 0; i + 2 < evs.length; i++) {
+        const g = evs.slice(i, i + 3);
+        const d = g[0].dur;
+        const r = red(i);
+        if (d <= 0 || d % 3 || d > E - r) continue;
+        if (g[1].on !== g[0].on + d || g[2].on !== g[1].on + d) continue;
+        if (g.some((e) => e.rest || e.tm || e.dur !== d)) continue;
+        if (aligned && (g[0].on - r) % div) continue;
+        for (const e of g) {
+          e.nd = (2 * d) / 3;
+          e.tm = true;
+        }
+      }
+    };
+    retuplet(true);
+    retuplet(false);
+  }
+
+  let changed = false;
+  for (const e of events) {
+    if (e.nd !== e.dur) {
+      changed = true;
+      for (const el of e.els) setDuration(el, e.nd);
+    }
+    if (e.tm)
+      for (const el of e.els) {
+        if (CHILD(el, "time-modification").length) continue;
+        addTimeModification(el);
+        changed = true;
+      }
+  }
+
+  // 重算 backup/forward：时间轴按修正后的音符时值走，回退量指回原来的小节内位置
+  const headNd = new Map(events.map((e) => [e.els[0], e.nd]));
+  let cur = 0;
+  for (const el of Array.from(measure.children)) {
+    if (el.localName === "backup" || el.localName === "forward") {
+      const d = num(CHILD(el, "duration")[0]?.textContent);
+      const nv =
+        el.localName === "backup"
+          ? cur - Math.min(cur, Math.max(0, origAfter.get(el) ?? 0))
+          : Math.min(d, Math.max(0, exp - cur));
+      cur += el.localName === "backup" ? -nv : nv;
+      if (nv === d) continue;
+      changed = true;
+      if (nv) setDuration(el, nv);
+      else el.remove();
+    } else if (headNd.has(el)) cur += headNd.get(el) ?? 0;
+  }
+  return changed;
+}
+
+/// 逐 part、逐小节做时值修正（见 fitMeasure）。跳过 implicit（弱起/尾小节）和拍号未知的小节
+/// （首个 <time> 之前不处理：拍号未知时无法判断超量是不是三连音，宁可不动）
+function fitMeasures(root: Element): boolean {
+  let changed = false;
+  for (const part of CHILD(root, "part")) {
+    const divs = divisionsTimeline(part);
+    let beats = 0;
+    let beatType = 0;
+    CHILD(part, "measure").forEach((measure, i) => {
+      const attrs = CHILD(measure, "attributes")[0];
+      const time = attrs && CHILD(attrs, "time")[0];
+      if (time) {
+        beats = num(CHILD(time, "beats")[0]?.textContent);
+        beatType = num(CHILD(time, "beat-type")[0]?.textContent);
+      }
+      if (!beats || !beatType || measure.getAttribute("implicit") === "yes") return;
+      if (fitMeasure(measure, divs[i], Math.round((beats * 4 * divs[i]) / beatType))) changed = true;
+    });
+  }
+  return changed;
 }
 
 /// 多 part 合并（原地修改 doc）。不适用（单 part / 小节数不一致）返回 false
@@ -143,7 +279,6 @@ function mergeParts(doc: Document, root: Element): boolean {
       }
     }
 
-    let lastDuration = 0;
     measures.forEach((pm, i) => {
       const mm = CHILD(merged, "measure")[i];
       if (!mm) return;
@@ -168,8 +303,7 @@ function mergeParts(doc: Document, root: Element): boolean {
       }
 
       // 回到本小节开头，再接着写这一 part 的内容（MusicXML 的多谱表靠 backup 叠时间轴）
-      const duration = scale(measureDuration(pm) || lastDuration);
-      lastDuration = duration;
+      const duration = cursorEnd(mm);
       if (duration > 0) {
         const backup = doc.createElement("backup");
         const d = doc.createElement("duration");
@@ -309,6 +443,7 @@ export function parseScoreDocument(data: Uint8Array): Document | null {
   const root = doc.documentElement;
   if (!root || root.localName !== "score-partwise") return null;
 
+  fitMeasures(root);
   mergeParts(doc, root);
   ensureTempo(doc, root);
   return doc;
@@ -332,8 +467,9 @@ export function normalizeScoreData(data: Uint8Array): Uint8Array | null {
   const root = doc.documentElement;
   if (!root || root.localName !== "score-partwise") return null;
 
+  const fitted = fitMeasures(root);
   const merged = mergeParts(doc, root);
   const tempo = ensureTempo(doc, root);
-  if (!merged && !tempo) return null;
+  if (!fitted && !merged && !tempo) return null;
   return new TextEncoder().encode(new XMLSerializer().serializeToString(doc));
 }
