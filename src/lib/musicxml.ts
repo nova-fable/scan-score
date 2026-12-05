@@ -95,61 +95,132 @@ function offsetStaff(el: Element, offset: number, doc: Document, defaultStaff: b
   for (const s of staves) s.textContent = String(num(s.textContent) + offset);
 }
 
-/// 把一小节裁到 exp tick 内（原地修改）：起点已越界的音符删除，跨过小节线的截短。
-/// 同时重算 <backup>/<forward>，保证多声部的时间轴仍然对齐（只截音符不改回退量，后续声部会错位）
-function fitMeasure(measure: Element, exp: number): boolean {
-  let changed = false;
-  let orig = 0; // OMR 原始时间轴上的位置
-  let cur = 0; // 裁剪后的位置，恒为 min(exp, orig)
-  let onset = 0; // 当前音符（和弦取首音）的起点
-  const setDur = (el: Element, value: number) => {
-    const d = CHILD(el, "duration")[0];
-    if (d) d.textContent = String(value);
-    changed = true;
-  };
+/// 小节时值修正（不删任何音符）。OMR 常把三连音组识别成三个普通音：Moonlight 第 7 小节高声部
+/// 前 9 个三连音八分（各 2 tick）后面跟 3 个普通八分（各 3 tick），合计 27 tick，超出 4/4 的 24。
+/// 这组应是三连音：同样三个音、时值 ×2/3 并标 time-modification 3:2，正好少 d tick。
+/// 按顺序还原，超出量够用才还原；优先拍首对齐的组，不够再补其余组。休止符可截到小节线（不是音符）。
+/// 仍超出的部分原样保留——宁可留着超量也不删音。
+type Ev = { els: Element[]; key: string; on: number; dur: number; nd: number; tm: boolean; rest: boolean };
+
+function setDuration(el: Element, value: number) {
+  const d = CHILD(el, "duration")[0];
+  if (d) d.textContent = String(value);
+}
+
+function addTimeModification(el: Element) {
+  const tm = el.ownerDocument.createElement("time-modification");
+  for (const [name, v] of [["actual-notes", 3], ["normal-notes", 2]] as const) {
+    const n = el.ownerDocument.createElement(name);
+    n.textContent = String(v);
+    tm.appendChild(n);
+  }
+  const after = Array.from(el.children).find((c) =>
+    ["stem", "notehead", "notehead-text", "staff", "beam", "notations", "lyric", "play", "listen"].includes(c.localName ?? ""),
+  );
+  el.insertBefore(tm, after ?? null);
+}
+
+function fitMeasure(measure: Element, div: number, exp: number): boolean {
+  const events: Ev[] = [];
+  const origAfter = new Map<Element, number>();
+  let orig = 0;
+  let last: Ev | undefined;
   for (const el of Array.from(measure.children)) {
     const d = num(CHILD(el, "duration")[0]?.textContent);
     if (el.localName === "backup" || el.localName === "forward") {
-      const prev = cur;
       orig += el.localName === "forward" ? d : -d;
-      cur = Math.min(exp, Math.max(0, orig));
-      const len = Math.abs(cur - prev);
-      if (len === d) continue;
-      if (len) setDur(el, len);
+      origAfter.set(el, orig);
+    } else if (el.localName === "note" && !CHILD(el, "grace").length) {
+      if (CHILD(el, "chord").length && last) last.els.push(el);
       else {
-        el.remove();
-        changed = true;
-      }
-    } else if (el.localName === "note") {
-      const chord = CHILD(el, "chord").length > 0;
-      if (!chord) {
-        onset = cur;
+        const text = (tag: string) => CHILD(el, tag)[0]?.textContent ?? "1";
+        last = {
+          els: [el],
+          key: `${text("staff")}|${text("voice")}`,
+          on: orig,
+          dur: d,
+          nd: d,
+          tm: CHILD(el, "time-modification").length > 0,
+          rest: CHILD(el, "rest").length > 0,
+        };
+        events.push(last);
         orig += d;
       }
-      if (onset >= exp) {
-        el.remove();
-        changed = true;
-        continue;
-      }
-      const nd = Math.min(d, exp - onset);
-      if (nd !== d) setDur(el, nd);
-      if (!chord) cur = onset + nd;
     }
+  }
+
+  for (const key of new Set(events.map((e) => e.key))) {
+    const evs = events.filter((e) => e.key === key);
+    const E = Math.max(...evs.map((e) => e.on + e.dur)) - exp;
+    if (E <= 0) continue;
+    const red = (i: number) => evs.slice(0, i).reduce((s, e) => s + e.dur - e.nd, 0);
+
+    const retuplet = (aligned: boolean) => {
+      for (let i = 0; i + 2 < evs.length; i++) {
+        const g = evs.slice(i, i + 3);
+        const d = g[0].dur;
+        const r = red(i);
+        if (d <= 0 || d % 3 || d > E - r) continue;
+        if (g[1].on !== g[0].on + d || g[2].on !== g[1].on + d) continue;
+        if (g.some((e) => e.rest || e.tm || e.dur !== d)) continue;
+        if (aligned && (g[0].on - r) % div) continue;
+        for (const e of g) {
+          e.nd = (2 * d) / 3;
+          e.tm = true;
+        }
+      }
+    };
+    retuplet(true);
+    retuplet(false);
+
+    evs.forEach((e, i) => {
+      const on = e.on - red(i);
+      if (e.rest && on < exp && on + e.nd > exp) e.nd = exp - on;
+    });
+  }
+
+  let changed = false;
+  for (const e of events) {
+    if (e.nd !== e.dur) {
+      changed = true;
+      for (const el of e.els) setDuration(el, e.nd);
+    }
+    if (e.tm)
+      for (const el of e.els) {
+        if (CHILD(el, "time-modification").length) continue;
+        addTimeModification(el);
+        changed = true;
+      }
+  }
+
+  // 重算 backup/forward：时间轴按修正后的音符时值走，回退量指回原来的小节内位置
+  const headNd = new Map(events.map((e) => [e.els[0], e.nd]));
+  let cur = 0;
+  for (const el of Array.from(measure.children)) {
+    if (el.localName === "backup" || el.localName === "forward") {
+      const d = num(CHILD(el, "duration")[0]?.textContent);
+      const nv =
+        el.localName === "backup"
+          ? cur - Math.min(cur, Math.max(0, origAfter.get(el) ?? 0))
+          : Math.min(d, Math.max(0, exp - cur));
+      cur += el.localName === "backup" ? -nv : nv;
+      if (nv === d) continue;
+      changed = true;
+      if (nv) setDuration(el, nv);
+      else el.remove();
+    } else if (headNd.has(el)) cur += headNd.get(el) ?? 0;
   }
   return changed;
 }
 
-/// 逐 part、逐小节做时值校验：超出拍号要求的声部裁到小节线内（OMR 偶尔把某个声部识别多出一截，
-/// 如 4/4 小节写出 27 tick，alphaTab 会把它排得挤压）。跳过 implicit（弱起/尾小节）。
-/// 首个小节缺拍号时沿用该 part 第一次出现的拍号（OMR 常把拍号只写在后面某小节，alphaTab 前面按 4/4 排）；
-/// 整个 part 都没有拍号的（自由节奏）不校验
+/// 逐 part、逐小节做时值修正（见 fitMeasure）。跳过 implicit（弱起/尾小节）和拍号未知的小节
+/// （首个 <time> 之前不处理：拍号未知时无法判断超量是不是三连音，宁可不动）
 function fitMeasures(root: Element): boolean {
   let changed = false;
   for (const part of CHILD(root, "part")) {
     const divs = divisionsTimeline(part);
-    const firstTime = part.getElementsByTagName("time")[0];
-    let beats = num(firstTime && CHILD(firstTime, "beats")[0]?.textContent);
-    let beatType = num(firstTime && CHILD(firstTime, "beat-type")[0]?.textContent);
+    let beats = 0;
+    let beatType = 0;
     CHILD(part, "measure").forEach((measure, i) => {
       const attrs = CHILD(measure, "attributes")[0];
       const time = attrs && CHILD(attrs, "time")[0];
@@ -158,7 +229,7 @@ function fitMeasures(root: Element): boolean {
         beatType = num(CHILD(time, "beat-type")[0]?.textContent);
       }
       if (!beats || !beatType || measure.getAttribute("implicit") === "yes") return;
-      if (fitMeasure(measure, Math.round((beats * 4 * divs[i]) / beatType))) changed = true;
+      if (fitMeasure(measure, divs[i], Math.round((beats * 4 * divs[i]) / beatType))) changed = true;
     });
   }
   return changed;
