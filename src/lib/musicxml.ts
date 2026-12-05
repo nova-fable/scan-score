@@ -44,16 +44,17 @@ export function divisionsTimeline(part: Element): number[] {
   return out;
 }
 
-/// 该小节第一段（第一个 <backup> 之前）的时值总和，用作回到小节线的 backup 距离
-function measureDuration(measure: Element): number {
-  let total = 0;
-  for (const c of Array.from(measure.children)) {
-    if (c.localName === "backup") break;
-    if (c.localName === "note" || c.localName === "forward") {
-      total += num(CHILD(c, "duration")[0]?.textContent);
-    }
+/// 小节内当前时间光标的位置（已写入内容的时间轴末端）：backup 回退、forward/音符前进，和弦音不前进。
+/// 合并时后续 part 要 backup 回到的正是这个位置，不能用它自己的时值（那和主 part 的实际长度可能对不上）
+function cursorEnd(measure: Element): number {
+  let c = 0;
+  for (const el of Array.from(measure.children)) {
+    const d = num(CHILD(el, "duration")[0]?.textContent);
+    if (el.localName === "backup") c -= d;
+    else if (el.localName === "forward") c += d;
+    else if (el.localName === "note" && !CHILD(el, "chord").length) c += d;
   }
-  return total;
+  return Math.max(0, c);
 }
 
 /// part 里除休止符外还有没有音符（纯休止的 part 是 OMR 造出来的空谱表）
@@ -92,6 +93,75 @@ function offsetStaff(el: Element, offset: number, doc: Document, defaultStaff: b
     return;
   }
   for (const s of staves) s.textContent = String(num(s.textContent) + offset);
+}
+
+/// 把一小节裁到 exp tick 内（原地修改）：起点已越界的音符删除，跨过小节线的截短。
+/// 同时重算 <backup>/<forward>，保证多声部的时间轴仍然对齐（只截音符不改回退量，后续声部会错位）
+function fitMeasure(measure: Element, exp: number): boolean {
+  let changed = false;
+  let orig = 0; // OMR 原始时间轴上的位置
+  let cur = 0; // 裁剪后的位置，恒为 min(exp, orig)
+  let onset = 0; // 当前音符（和弦取首音）的起点
+  const setDur = (el: Element, value: number) => {
+    const d = CHILD(el, "duration")[0];
+    if (d) d.textContent = String(value);
+    changed = true;
+  };
+  for (const el of Array.from(measure.children)) {
+    const d = num(CHILD(el, "duration")[0]?.textContent);
+    if (el.localName === "backup" || el.localName === "forward") {
+      const prev = cur;
+      orig += el.localName === "forward" ? d : -d;
+      cur = Math.min(exp, Math.max(0, orig));
+      const len = Math.abs(cur - prev);
+      if (len === d) continue;
+      if (len) setDur(el, len);
+      else {
+        el.remove();
+        changed = true;
+      }
+    } else if (el.localName === "note") {
+      const chord = CHILD(el, "chord").length > 0;
+      if (!chord) {
+        onset = cur;
+        orig += d;
+      }
+      if (onset >= exp) {
+        el.remove();
+        changed = true;
+        continue;
+      }
+      const nd = Math.min(d, exp - onset);
+      if (nd !== d) setDur(el, nd);
+      if (!chord) cur = onset + nd;
+    }
+  }
+  return changed;
+}
+
+/// 逐 part、逐小节做时值校验：超出拍号要求的声部裁到小节线内（OMR 偶尔把某个声部识别多出一截，
+/// 如 4/4 小节写出 27 tick，alphaTab 会把它排得挤压）。跳过 implicit（弱起/尾小节）。
+/// 首个小节缺拍号时沿用该 part 第一次出现的拍号（OMR 常把拍号只写在后面某小节，alphaTab 前面按 4/4 排）；
+/// 整个 part 都没有拍号的（自由节奏）不校验
+function fitMeasures(root: Element): boolean {
+  let changed = false;
+  for (const part of CHILD(root, "part")) {
+    const divs = divisionsTimeline(part);
+    const firstTime = part.getElementsByTagName("time")[0];
+    let beats = num(firstTime && CHILD(firstTime, "beats")[0]?.textContent);
+    let beatType = num(firstTime && CHILD(firstTime, "beat-type")[0]?.textContent);
+    CHILD(part, "measure").forEach((measure, i) => {
+      const attrs = CHILD(measure, "attributes")[0];
+      const time = attrs && CHILD(attrs, "time")[0];
+      if (time) {
+        beats = num(CHILD(time, "beats")[0]?.textContent);
+        beatType = num(CHILD(time, "beat-type")[0]?.textContent);
+      }
+      if (!beats || !beatType || measure.getAttribute("implicit") === "yes") return;
+      if (fitMeasure(measure, Math.round((beats * 4 * divs[i]) / beatType))) changed = true;
+    });
+  }
+  return changed;
 }
 
 /// 多 part 合并（原地修改 doc）。不适用（单 part / 小节数不一致）返回 false
@@ -143,7 +213,6 @@ function mergeParts(doc: Document, root: Element): boolean {
       }
     }
 
-    let lastDuration = 0;
     measures.forEach((pm, i) => {
       const mm = CHILD(merged, "measure")[i];
       if (!mm) return;
@@ -168,8 +237,7 @@ function mergeParts(doc: Document, root: Element): boolean {
       }
 
       // 回到本小节开头，再接着写这一 part 的内容（MusicXML 的多谱表靠 backup 叠时间轴）
-      const duration = scale(measureDuration(pm) || lastDuration);
-      lastDuration = duration;
+      const duration = cursorEnd(mm);
       if (duration > 0) {
         const backup = doc.createElement("backup");
         const d = doc.createElement("duration");
@@ -309,6 +377,7 @@ export function parseScoreDocument(data: Uint8Array): Document | null {
   const root = doc.documentElement;
   if (!root || root.localName !== "score-partwise") return null;
 
+  fitMeasures(root);
   mergeParts(doc, root);
   ensureTempo(doc, root);
   return doc;
@@ -332,8 +401,9 @@ export function normalizeScoreData(data: Uint8Array): Uint8Array | null {
   const root = doc.documentElement;
   if (!root || root.localName !== "score-partwise") return null;
 
+  const fitted = fitMeasures(root);
   const merged = mergeParts(doc, root);
   const tempo = ensureTempo(doc, root);
-  if (!merged && !tempo) return null;
+  if (!fitted && !merged && !tempo) return null;
   return new TextEncoder().encode(new XMLSerializer().serializeToString(doc));
 }
