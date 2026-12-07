@@ -501,6 +501,17 @@ const EN: Record<string, string> = {
   "本遍通过，提速到 {n} BPM": "Pass — up to {n} BPM",
   "达到目标速度 {n} BPM 🎯": "Target reached: {n} BPM 🎯",
   "停止回放": "Stop playback",
+  "等我弹": "Wait for me",
+  "等弹": "Wait",
+  "等我弹（播放到每小节停下，弹对才继续，需 MIDI 输入）":
+    "Wait for me (pauses at each bar until you play it right — needs MIDI input)",
+  "等我弹已开：播放到每小节会停下，弹对再继续":
+    "Wait mode on: playback pauses at each bar until you play it right",
+  "等弹 {got}/{need}": "Waiting {got}/{need}",
+  "小节 {n} 一直没弹出来": "Bar {n} still not played",
+  "继续等": "Keep waiting",
+  "降速 10% 继续": "10% slower, continue",
+  "跳过，继续播放": "Skip, keep playing",
 };
 
 interface LangState {

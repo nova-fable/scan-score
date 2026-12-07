@@ -55,6 +55,14 @@ interface Props {
   onFollowScopeChange?: (scope: FollowScope) => void;
   onFollowStrictChange?: (mode: "loose" | "strict") => void;
   onMidiDeviceChange?: (device: string) => void;
+  /// 等我弹（wait mode）：播放到小节边界停下，弹出该小节若干正确音才继续
+  waitOn?: boolean;
+  /// armed=正在等这小节；timeout=超时（出跳过/降速面板）
+  waitPhase?: "armed" | "timeout" | null;
+  waitBar?: number | null;
+  waitProgress?: { got: number; need: number } | null;
+  onToggleWait?: () => void;
+  onWaitAction?: (a: "wait" | "resume") => void;
   /// 练习状态变化上报（父级防抖落库）
   onPractice?: (p: {
     speed?: number;
@@ -110,6 +118,12 @@ export default function PlayerBar({
   midiDevice = "",
   staffCount = 0,
   onToggleFollow,
+  waitOn = false,
+  waitPhase = null,
+  waitBar = null,
+  waitProgress = null,
+  onToggleWait,
+  onWaitAction,
   onFollowScopeChange,
   onFollowStrictChange,
   onMidiDeviceChange,
@@ -825,6 +839,66 @@ export default function PlayerBar({
                 )}
               </div>
             </div>
+          </div>
+        )}
+        {/* 等我弹：播放到小节边界停下，弹对才继续；超时弹跳过/降速面板 */}
+        {onToggleWait && (
+          <div className="group/wait relative flex items-center">
+            <button
+              onClick={onToggleWait}
+              aria-pressed={waitOn}
+              className={`h-8 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-semibold ${
+                waitPhase === "timeout"
+                  ? "animate-pulse border-gold bg-gold/25 text-ink"
+                  : waitOn
+                    ? "border-gold bg-gold/15 text-ink"
+                    : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+              }`}
+              title={t("等我弹（播放到每小节停下，弹对才继续，需 MIDI 输入）")}
+              aria-label={t("等我弹")}
+            >
+              {waitOn && waitPhase === "armed" && waitProgress
+                ? t("等弹 {got}/{need}", {
+                    got: String(waitProgress.got),
+                    need: String(waitProgress.need),
+                  })
+                : t("等弹")}
+            </button>
+            {waitPhase === "timeout" && (
+              <div className="absolute bottom-full left-1/2 z-30 -translate-x-1/2 pb-1.5">
+                <div className="w-64 rounded-lg border border-hair bg-paper-bright p-3 shadow-lg">
+                  <div className="text-xs font-semibold text-bind">
+                    {t("小节 {n} 一直没弹出来", { n: String(waitBar ?? "") })}
+                  </div>
+                  <div className="mt-2 flex flex-col gap-1.5">
+                    <button
+                      onClick={() => onWaitAction?.("wait")}
+                      className="rounded-md border border-hair-strong px-2 py-1 text-xs text-bind hover:bg-paper-dim"
+                    >
+                      {t("继续等")}
+                    </button>
+                    <button
+                      onClick={() => {
+                        const next = Math.max(0.25, speed * 0.9);
+                        setSpeed(next);
+                        if (api?.player) api.player.playbackSpeed = next;
+                        onPractice?.({ speed: next });
+                        onWaitAction?.("resume");
+                      }}
+                      className="rounded-md border border-hair-strong px-2 py-1 text-xs text-bind hover:bg-paper-dim"
+                    >
+                      {t("降速 10% 继续")}
+                    </button>
+                    <button
+                      onClick={() => onWaitAction?.("resume")}
+                      className="rounded-md bg-ink px-2 py-1 text-xs font-semibold text-paper hover:opacity-90"
+                    >
+                      {t("跳过，继续播放")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
         {/* 节拍器:hover 弹出上方音量面板;滑杆拖到 0 即关闭,拉起即开启 */}

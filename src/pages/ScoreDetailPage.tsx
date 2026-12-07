@@ -30,6 +30,7 @@ import {
   type FollowScope,
   type FollowStatus,
 } from "../lib/score-follow";
+import { WaitGate } from "../lib/wait-gate";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
@@ -597,6 +598,97 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     return steps.length;
   };
 
+  // ── 等我弹（wait mode）：播放到小节边界暂停，弹出该小节 ≥N 个正确音才继续。
+  // 节奏型门控（不依赖内容匹配的逐拍精确判定），超时给「继续等/降速/跳过」，绝不死锁。
+  const [waitOn, setWaitOn] = useState(false);
+  const waitOnRef = useRef(false);
+  waitOnRef.current = waitOn;
+  const waitGateRef = useRef(new WaitGate());
+  const [waitPhase, setWaitPhase] = useState<"armed" | "timeout" | null>(null);
+  const [waitProgress, setWaitProgress] = useState<{ got: number; need: number } | null>(null);
+  const waitTimerRef = useRef<number | undefined>(undefined);
+  const WAIT_TIMEOUT_MS = 20000;
+
+  /// 小节号 → 该小节（全谱表）的音高集合；空集合的小节不设门
+  const barPitchSet = (barIdx: number): Set<number> => {
+    const sc = scoreModelRef.current;
+    const set = new Set<number>();
+    if (!sc) return set;
+    for (const track of sc.tracks) {
+      for (const staff of track.staves) {
+        const bar = staff.bars[barIdx];
+        if (!bar) continue;
+        for (const v of bar.voices) {
+          for (const b of v.beats) {
+            for (const n of b.notes) set.add(n.realValue);
+          }
+        }
+      }
+    }
+    return set;
+  };
+
+  const clearWaitTimer = () => {
+    if (waitTimerRef.current !== undefined) {
+      window.clearTimeout(waitTimerRef.current);
+      waitTimerRef.current = undefined;
+    }
+  };
+
+  const clearWaitGate = () => {
+    clearWaitTimer();
+    waitGateRef.current.clear();
+    setWaitPhase(null);
+    setWaitProgress(null);
+  };
+
+  /// 播放到新小节：设门并暂停（空小节不设门，直接过）
+  const armWaitGate = (barIdx: number) => {
+    if (!waitGateRef.current.arm(barIdx, barPitchSet(barIdx))) return;
+    setWaitPhase("armed");
+    setWaitProgress({ got: 0, need: waitGateRef.current.need });
+    atApiRef.current?.pause();
+    clearWaitTimer();
+    waitTimerRef.current = window.setTimeout(() => setWaitPhase("timeout"), WAIT_TIMEOUT_MS);
+  };
+
+  /// 解锁：清门 + 恢复播放
+  const waitUnlock = () => {
+    clearWaitGate();
+    atApiRef.current?.playPause();
+  };
+
+  /// 门内命中：聚簇音高 ∩ 小节音集合
+  const feedWaitGate = (pitches: number[]): boolean => {
+    const gate = waitGateRef.current;
+    if (!gate.armed) return false;
+    const r = gate.feed(pitches);
+    setWaitProgress({ got: gate.got, need: gate.need });
+    if (r === "unlocked") waitUnlock();
+    return true; // 门开着就不喂对齐器（免得跟随光标先跑）
+  };
+
+  // 用户在门开着时手动恢复播放 → 门自动失效（不等了直接过）
+  useEffect(() => {
+    if (playing && waitGateRef.current.armed) clearWaitGate();
+  }, [playing]);
+
+  /// 超时面板的动作：wait=继续等（重置计时），resume=跳过/降速后恢复
+  const onWaitAction = (a: "wait" | "resume") => {
+    if (a === "wait") {
+      setWaitPhase("armed");
+      clearWaitTimer();
+      waitTimerRef.current = window.setTimeout(() => setWaitPhase("timeout"), WAIT_TIMEOUT_MS);
+    } else {
+      waitUnlock();
+    }
+  };
+
+  const stopWaitMode = () => {
+    setWaitOn(false);
+    clearWaitGate();
+  };
+
   const flushMidiCluster = () => {
     if (midiClusterTimerRef.current !== undefined) {
       window.clearTimeout(midiClusterTimerRef.current);
@@ -604,6 +696,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
     const cluster = midiClusterRef.current;
     midiClusterRef.current = null;
+    // 等我弹的门先吃聚簇
+    if (cluster && feedWaitGate(cluster.pitches)) return;
     const aligner = followAlignerRef.current;
     if (!cluster || !aligner) return;
     aligner.feed(cluster.pitches);
@@ -630,23 +724,9 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
   };
 
-  const toggleFollow = async () => {
-    if (followOn) {
-      setFollowOn(false);
-      followUnlistenRef.current?.();
-      followUnlistenRef.current = null;
-      followAlignerRef.current = null;
-      setFollowBeat(null);
-      setFollowStatus({ state: "idle", bar: null });
-      api.stopMidiListener().catch(() => {});
-      return;
-    }
-    if (!scoreModelRef.current || !isPlayable) return;
-    const count = buildFollowAligner(scoreModelRef.current, followScope, followStrict);
-    if (count === 0) {
-      showToast({ message: t("这首谱没有可跟随的音符") }, 6000);
-      return;
-    }
+  /// MIDI 监听 + 事件订阅（跟随与等我弹共用；已订阅则幂等返回 true）
+  const ensureMidiListener = async (): Promise<boolean> => {
+    if (followUnlistenRef.current) return true;
     let device = midiDevice;
     if (!device) {
       const ports = await api.listMidiInputs().catch(() => [] as string[]);
@@ -655,13 +735,13 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
     if (!device) {
       showToast({ message: t("没有找到 MIDI 输入设备——请确认键盘已连接或配对") }, 6000);
-      return;
+      return false;
     }
     try {
       await api.startMidiListener(device);
     } catch (e) {
       showToast({ message: String(e) }, 6000);
-      return;
+      return false;
     }
     localStorage.setItem(MIDI_DEVICE_KEY, device);
     const unNote = await events.onMidiNote(onMidiNote);
@@ -672,7 +752,44 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
       unNote();
       unStatus();
     };
+    return true;
+  };
+
+  const releaseMidiListener = () => {
+    followUnlistenRef.current?.();
+    followUnlistenRef.current = null;
+    api.stopMidiListener().catch(() => {});
+  };
+
+  const toggleFollow = async () => {
+    if (followOn) {
+      setFollowOn(false);
+      followAlignerRef.current = null;
+      setFollowBeat(null);
+      setFollowStatus({ state: "idle", bar: null });
+      if (!waitOnRef.current) releaseMidiListener();
+      return;
+    }
+    if (!scoreModelRef.current || !isPlayable) return;
+    const count = buildFollowAligner(scoreModelRef.current, followScope, followStrict);
+    if (count === 0) {
+      showToast({ message: t("这首谱没有可跟随的音符") }, 6000);
+      return;
+    }
+    if (!(await ensureMidiListener())) return;
     setFollowOn(true);
+  };
+
+  const toggleWait = async () => {
+    if (waitOn) {
+      stopWaitMode();
+      if (!followOn) releaseMidiListener();
+      return;
+    }
+    if (!scoreModelRef.current || !isPlayable) return;
+    if (!(await ensureMidiListener())) return;
+    setWaitOn(true);
+    showToast({ message: t("等我弹已开：播放到每小节会停下，弹对再继续") }, 5000);
   };
 
   const changeFollowScope = (scope: FollowScope) => {
@@ -709,6 +826,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     () => () => {
       followUnlistenRef.current?.();
       if (midiClusterTimerRef.current !== undefined) window.clearTimeout(midiClusterTimerRef.current);
+      if (waitTimerRef.current !== undefined) window.clearTimeout(waitTimerRef.current);
       api.stopMidiListener().catch(() => {});
     },
     [],
@@ -1444,6 +1562,10 @@ ${body}
                     if (bar !== currentBarRef.current) {
                       currentBarRef.current = bar;
                       setCurrentBar(bar);
+                      // 等我弹：小节边界设门 + 暂停（gate 已有值说明还在等，别覆盖）
+                      if (waitOnRef.current && bar != null && !waitGateRef.current.armed) {
+                        armWaitGate(bar);
+                      }
                     }
                   } catch {
                     // tickCache 还没就绪（刚加载/换谱）：保持上次位置
@@ -1451,6 +1573,7 @@ ${body}
                 },
                 onFinished: () => {
                   setPlaying(false);
+                  clearWaitGate();
                   // 连播队列:歌单「连播」进入后,播完自动切下一首
                   const next = useUi.getState().advancePlayQueue();
                   if (next) openScore(next);
@@ -1901,6 +2024,12 @@ ${body}
           midiDevice={midiDevice}
           staffCount={staffCount}
           onToggleFollow={() => void toggleFollow()}
+          waitOn={waitOn}
+          waitPhase={waitPhase}
+          waitBar={waitGateRef.current.armed ? waitGateRef.current.bar + 1 : null}
+          waitProgress={waitProgress}
+          onToggleWait={() => void toggleWait()}
+          onWaitAction={onWaitAction}
           onFollowScopeChange={changeFollowScope}
           onFollowStrictChange={changeFollowStrict}
           onMidiDeviceChange={(d) => void changeMidiDevice(d)}
