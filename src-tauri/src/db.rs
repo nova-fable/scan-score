@@ -152,6 +152,13 @@ impl Db {
                  ALTER TABLE practice_log ADD COLUMN segment_id TEXT;",
             )?;
         }
+        // 增量迁移：自动速度爬梯开关与步进
+        if !Self::column_exists(conn, "practice_state", "ladder_enabled")? {
+            conn.execute_batch(
+                "ALTER TABLE practice_state ADD COLUMN ladder_enabled INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE practice_state ADD COLUMN ladder_step INTEGER NOT NULL DEFAULT 2;",
+            )?;
+        }
         Ok(())
     }
 
@@ -859,7 +866,8 @@ impl Db {
         let conn = self.0.lock().unwrap();
         conn.query_row(
             "SELECT speed, volume, loop_enabled, layout, scale, ab_start, ab_end,
-                    metronome_enabled, metronome_volume, count_in_enabled, target_bpm
+                    metronome_enabled, metronome_volume, count_in_enabled, target_bpm,
+                    ladder_enabled, ladder_step
              FROM practice_state WHERE score_id = ?1",
             params![score_id],
             |row| {
@@ -875,6 +883,8 @@ impl Db {
                     metronome_volume: row.get(8)?,
                     count_in_enabled: row.get::<_, i64>(9)? != 0,
                     target_bpm: row.get(10)?,
+                    ladder_enabled: row.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
+                    ladder_step: row.get::<_, Option<i64>>(12)?.unwrap_or(2),
                 })
             },
         )
@@ -890,13 +900,14 @@ impl Db {
         conn.execute(
             "INSERT INTO practice_state
                 (score_id, speed, volume, loop_enabled, layout, scale, ab_start, ab_end,
-                 metronome_enabled, metronome_volume, count_in_enabled, target_bpm, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 metronome_enabled, metronome_volume, count_in_enabled, target_bpm,
+                 ladder_enabled, ladder_step, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(score_id) DO UPDATE SET
                 speed = ?2, volume = ?3, loop_enabled = ?4, layout = ?5,
                 scale = ?6, ab_start = ?7, ab_end = ?8,
                 metronome_enabled = ?9, metronome_volume = ?10, count_in_enabled = ?11,
-                target_bpm = ?12, updated_at = ?13",
+                target_bpm = ?12, ladder_enabled = ?13, ladder_step = ?14, updated_at = ?15",
             params![
                 score_id,
                 p.speed,
@@ -910,6 +921,8 @@ impl Db {
                 p.metronome_volume,
                 p.count_in_enabled as i64,
                 p.target_bpm,
+                p.ladder_enabled as i64,
+                p.ladder_step,
                 now()
             ],
         )?;
@@ -1131,6 +1144,8 @@ mod tests {
                 metronome_volume: 1.5,
                 count_in_enabled: false,
                 target_bpm: Some(92),
+                ladder_enabled: true,
+                ladder_step: 4,
             },
         )
         .unwrap();
@@ -1139,9 +1154,11 @@ mod tests {
         assert_eq!(stats[0].max_bpm, 84);
         assert_eq!(stats[0].target_bpm, Some(92));
 
-        // 目标速度读回
+        // 目标速度读回（含爬梯字段往返）
         let ps = db.get_practice_state("s1").unwrap().unwrap();
         assert_eq!(ps.target_bpm, Some(92));
+        assert!(ps.ladder_enabled);
+        assert_eq!(ps.ladder_step, 4);
 
         // 分段目标
         let seg = AbSegment {

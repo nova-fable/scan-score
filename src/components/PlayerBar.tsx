@@ -39,6 +39,11 @@ interface Props {
   baseTempo?: number;
   /// 已保存的目标速度（BPM；null = 未设置）
   initialTargetBpm?: number | null;
+  /// 自动爬梯（保存于 practice_state）
+  initialLadderOn?: boolean;
+  initialLadderStep?: number;
+  /// 播放位置 tick（playerPositionChanged 透传；爬梯回绕检测用）
+  currentTick?: number;
   /// 跟随练习模式（MIDI 弹到哪谱子跟到哪）
   followOn?: boolean;
   followStatus?: FollowStatus | null;
@@ -60,6 +65,8 @@ interface Props {
     metronomeVolume?: number;
     countInEnabled?: boolean;
     targetBpm?: number | null;
+    ladderEnabled?: boolean;
+    ladderStep?: number;
   }) => void;
   /// 当前生效的已保存循环段落变化上报（练习日志按分段归因）
   onActiveSegmentChange?: (segmentId: string | null) => void;
@@ -93,6 +100,9 @@ export default function PlayerBar({
   initialCountIn,
   baseTempo,
   initialTargetBpm,
+  initialLadderOn,
+  initialLadderStep,
+  currentTick,
   followOn = false,
   followStatus = null,
   followScope = "all",
@@ -164,6 +174,65 @@ export default function PlayerBar({
   );
   const currentBpm =
     baseTempo && baseTempo > 0 ? Math.round(baseTempo * (speed || 1)) : null;
+
+  // ── 自动速度爬梯 ──
+  // 循环每回绕一遍算一次"遍"：未标失误 → +step BPM，标了失误 → -step BPM。
+  // 失误来源：跟弹模式的 drift（连续 stray）自动记；手动点「本遍失误」也可记。
+  // 到目标 BPM 提示达成并自动关爬梯（不再继续提速）。
+  const [ladderOn, setLadderOn] = useState(initialLadderOn ?? false);
+  const [ladderStep, setLadderStep] = useState(initialLadderStep ?? 2);
+  const missPendingRef = useRef(false);
+  const prevTickRef = useRef<number | null>(null);
+  const ladderRefs = useRef({ loop: false, loopA: null as number | null, loopB: null as number | null, speed: 1, targetBpm: null as number | null, ladderStep: 2, ladderOn: false });
+  ladderRefs.current = { loop, loopA, loopB, speed, targetBpm, ladderStep, ladderOn };
+
+  useEffect(() => {
+    if (followStatus?.state === "drift") missPendingRef.current = true;
+  }, [followStatus?.state]);
+
+  useEffect(() => {
+    const cur = currentTick;
+    const prev = prevTickRef.current;
+    prevTickRef.current = cur ?? null;
+    const r = ladderRefs.current;
+    if (cur == null || prev == null || !r.ladderOn || !playing || !r.loop) return;
+    const base = baseTempo && baseTempo > 0 ? baseTempo : null;
+    if (!base || !api?.player) return;
+    const lo = r.loopA ?? 0;
+    const hi = r.loopB ?? api.endTick;
+    const span = hi - lo;
+    if (span <= 0) return;
+    // 回绕判定：上一帧在区间尾部（>末端前 1/4），这一帧回到起点附近
+    if (!(prev > cur + 100 && prev >= hi - span * 0.25 && cur <= lo + span * 0.25)) return;
+
+    const miss = missPendingRef.current;
+    missPendingRef.current = false;
+    const curBpm = Math.round(base * r.speed);
+    const nextBpm = Math.max(20, curBpm + (miss ? -r.ladderStep : r.ladderStep));
+    const nextSpeed = Math.min(3, Math.max(0.25, nextBpm / base));
+    if (Math.abs(nextSpeed - r.speed) > 0.001) {
+      setSpeed(nextSpeed);
+      api.player.playbackSpeed = nextSpeed;
+      onPractice?.({ speed: nextSpeed });
+      const nb = Math.round(base * nextSpeed);
+      // 每遍一条 BPM 记录（时长为 0，只作爬梯数据点，不进时长统计）
+      tauriApi.add_practice_time(scoreId, 0, nb, activeSegId ?? undefined).catch(() => {});
+      showToast(
+        {
+          message: miss
+            ? t("本遍失误，回到 {n} BPM", { n: String(nb) })
+            : t("本遍通过，提速到 {n} BPM", { n: String(nb) }),
+        },
+        2500,
+      );
+      if (!miss && r.targetBpm != null && nb >= r.targetBpm) {
+        showToast({ message: t("达到目标速度 {n} BPM 🎯", { n: String(r.targetBpm) }) }, 6000);
+        setLadderOn(false);
+        onPractice?.({ ladderEnabled: false });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentTick]);
   // 跟随练习:MIDI 设备列表(面板展开/开启时才拉取)与状态文案
   const midiInputs = useQuery({
     queryKey: ["midiInputs"],
@@ -1085,11 +1154,73 @@ export default function PlayerBar({
                       : t("距目标还差 {n} BPM", { n: String(targetBpm - currentBpm) })}
                   </div>
                 )}
+                {/* 自动爬梯：循环过一遍 ±step BPM；失误点「本遍失误」回落 */}
+                <div className="mt-2 flex items-center justify-between gap-3 border-t border-hair pt-2">
+                  <label
+                    className="flex cursor-pointer items-center gap-1.5 text-xs text-bind/70"
+                    title={t("循环每过一遍自动提速；开启循环（L）后生效，弹错点「本遍失误」回落")}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ladderOn}
+                      onChange={(e) => {
+                        const v = e.target.checked;
+                        setLadderOn(v);
+                        missPendingRef.current = false;
+                        onPractice?.({ ladderEnabled: v });
+                      }}
+                      className="accent-ink"
+                    />
+                    {t("自动爬梯")}
+                  </label>
+                  <label className="flex items-center gap-1 text-xs text-bind/60">
+                    ±
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={ladderStep}
+                      onChange={(e) => {
+                        const v = Math.round(Number(e.target.value));
+                        if (Number.isFinite(v) && v >= 1 && v <= 20) {
+                          setLadderStep(v);
+                          onPractice?.({ ladderStep: v });
+                        }
+                      }}
+                      aria-label={t("每遍步进（BPM）")}
+                      className="w-12 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-0.5 text-right text-xs tabular-nums text-bind outline-none focus:border-ink"
+                    />
+                    {t("BPM/遍")}
+                  </label>
+                </div>
+                {ladderOn && !loop && (
+                  <div className="mt-1 text-[11px] text-bind/55">
+                    {t("爬梯已开，开启循环（L / A-B 段）后每过一遍生效")}
+                  </div>
+                )}
               </>
             )}
           </div>
         </div>
       </div>
+
+      {/* 本遍失误标记：爬梯开启时显示，下一遍回绕时回落步进 */}
+      {ladderOn && (
+        <button
+          onClick={() => {
+            missPendingRef.current = true;
+            showToast({ message: t("已记：本遍失误，过遍时回落") }, 1800);
+          }}
+          className={`ml-1 h-8 whitespace-nowrap rounded-full border px-2.5 text-[11px] ${
+            missPendingRef.current
+              ? "border-spot-fail/60 bg-spot-fail/10 font-semibold text-spot-fail"
+              : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+          }`}
+          title={t("本遍弹错了，下一遍开始时回落步进")}
+        >
+          {t("失误")}
+        </button>
+      )}
 
         {/* 轨道 chip 的唯一用途是分轨静音；单轨时"静音唯一音轨"等于静音全曲，没有意义 */}
         {tracks.length > 1 && (

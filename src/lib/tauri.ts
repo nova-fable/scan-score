@@ -89,6 +89,10 @@ export interface PracticeState {
   countInEnabled: boolean;
   /// 目标速度（BPM，练习爬梯的终点；null = 未设置）
   targetBpm: number | null;
+  /// 自动速度爬梯：循环每过一遍按步进提速/回落
+  ladderEnabled: boolean;
+  /// 每遍步进（BPM，默认 2）
+  ladderStep: number;
 }
 
 /// A-B 循环段落(命名保存,一键切换)

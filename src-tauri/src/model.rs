@@ -136,10 +136,20 @@ pub struct PracticeState {
     /// 目标速度(BPM,练习爬梯的终点;空 = 未设置)
     #[serde(default)]
     pub target_bpm: Option<i64>,
+    /// 自动速度爬梯：循环每过一遍按 ladder_step(BPM) 提速/回落
+    #[serde(default)]
+    pub ladder_enabled: bool,
+    /// 每遍步进(BPM,默认 +2)
+    #[serde(default = "default_ladder_step")]
+    pub ladder_step: i64,
 }
 
 fn default_metronome_volume() -> f64 {
     1.5
+}
+
+fn default_ladder_step() -> i64 {
+    2
 }
 
 /// A-B 循环段落(命名保存,一键切换)

@@ -95,7 +95,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const queryClient = useQueryClient();
   const [atApi, setAtApi] = useState<AlphaTabApi | null>(null);
   const [playing, setPlaying] = useState(false);
-  const [position, setPosition] = useState({ currentTimeMs: 0, endTimeMs: 0 });
+  const [position, setPosition] = useState({ currentTimeMs: 0, endTimeMs: 0, currentTick: 0 });
   /// 播放中的当前小节（masterBar.index，0 起）；对照面板同步高亮用
   const [currentBar, setCurrentBar] = useState<number | null>(null);
   const currentBarRef = useRef<number | null>(null);
@@ -186,6 +186,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         metronomeVolume: 1.5,
         countInEnabled: false,
         targetBpm: null,
+        ladderEnabled: false,
+        ladderStep: 2,
       };
       const draft = practiceDraftRef.current;
       const next: PracticeState = {
@@ -200,6 +202,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         metronomeVolume: draft.metronomeVolume ?? base.metronomeVolume,
         countInEnabled: draft.countInEnabled ?? base.countInEnabled,
         targetBpm: draft.targetBpm ?? base.targetBpm,
+        ladderEnabled: draft.ladderEnabled ?? base.ladderEnabled,
+        ladderStep: draft.ladderStep ?? base.ladderStep,
       };
       practiceDraftRef.current = {};
       practiceRef.current = next;
@@ -1426,7 +1430,7 @@ ${body}
                 },
                 onPlayerState: setPlaying,
                 onPosition: (currentTimeMs, endTimeMs, currentTick) => {
-                  setPosition({ currentTimeMs, endTimeMs });
+                  setPosition({ currentTimeMs, endTimeMs, currentTick });
                   // tick → 当前小节（tickCache 处理重复/跳转）；只在小节变化时 setState
                   const a = atApiRef.current;
                   const sc = scoreModelRef.current;
@@ -1875,6 +1879,7 @@ ${body}
           playing={playing}
           currentTimeMs={position.currentTimeMs}
           endTimeMs={position.endTimeMs}
+          currentTick={position.currentTick}
           tracks={tracks}
           initialSpeed={practice.data?.speed}
           initialVolume={practice.data?.volume}
@@ -1900,6 +1905,8 @@ ${body}
           onFollowStrictChange={changeFollowStrict}
           onMidiDeviceChange={(d) => void changeMidiDevice(d)}
           initialTargetBpm={practice.data?.targetBpm}
+          initialLadderOn={practice.data?.ladderEnabled}
+          initialLadderStep={practice.data?.ladderStep}
           onActiveSegmentChange={onActiveSegmentChange}
           onToggleMute={(track) => {
             if (!atApi) return;

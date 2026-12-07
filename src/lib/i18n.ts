@@ -485,6 +485,22 @@ const EN: Record<string, string> = {
   "移除标签（多个用逗号分隔）": "Remove tags (comma-separated)",
   "已批量更新所选曲谱": "Selected scores updated",
   "批量更新失败：{e}": "Batch update failed: {e}",
+
+  // ── 自动速度爬梯 ──
+  "自动爬梯": "Auto tempo ladder",
+  "BPM/遍": "BPM/pass",
+  "每遍步进（BPM）": "Step per pass (BPM)",
+  "循环每过一遍自动提速；开启循环（L）后生效，弹错点「本遍失误」回落":
+    "Speeds up on every loop pass; enable looping (L) to activate. Tap \"miss\" on a bad pass to step back.",
+  "爬梯已开，开启循环（L / A-B 段）后每过一遍生效":
+    "Ladder on — enable looping (L / A-B segment) for passes to count",
+  "失误": "Miss",
+  "本遍弹错了，下一遍开始时回落步进": "Messed up this pass — steps down on the next pass",
+  "已记：本遍失误，过遍时回落": "Marked: missed this pass, stepping down at wrap",
+  "本遍失误，回到 {n} BPM": "Missed — back to {n} BPM",
+  "本遍通过，提速到 {n} BPM": "Pass — up to {n} BPM",
+  "达到目标速度 {n} BPM 🎯": "Target reached: {n} BPM 🎯",
+  "停止回放": "Stop playback",
 };
 
 interface LangState {
