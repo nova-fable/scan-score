@@ -534,6 +534,20 @@ const EN: Record<string, string> = {
   "小节刻度未就绪": "Bar ticks not ready yet",
   "只看有小节批注的曲子": "Only show scores with bar marks",
   "有标记": "Marked",
+  "今日打卡": "Today",
+  "连续 {n} 天": "{n}-day streak",
+  "每日目标": "Daily goal",
+  "每日目标分钟": "Daily goal (minutes)",
+  "点击修改每日目标": "Click to change the daily goal",
+  "目标 {n} 分钟/天": "Goal {n} min/day",
+  "今天已练 {a} / {b} 分钟": "Practiced {a} / {b} min today",
+  "今天已练 {a} 分钟": "Practiced {a} min today",
+  "今天该练哪首": "What to practice today",
+  "还没有可弹的曲子": "No playable scores yet",
+  "还没练过": "Never practiced",
+  "今天练过了": "Practiced today",
+  "{n} 天没练了": "{n} days since last practice",
+  "距目标 BPM 还差 {n}": "{n} BPM to target",
 };
 
 interface LangState {

@@ -118,6 +118,25 @@ export interface BarMark {
   createdAt: string;
 }
 
+/// 练习打卡总览（每日目标 + 连续天数 + 今日推荐）
+export interface PracticeGoals {
+  /// 每日目标分钟
+  goalMin: number;
+  /// 今日已练秒数
+  todaySeconds: number;
+  /// 连续达标天数
+  streak: number;
+  suggestions: PracticeSuggestion[];
+}
+
+/// 练习推荐：daysSince/gapBpm 结构化理由字段（null = 从未练过 / 无差距）
+export interface PracticeSuggestion {
+  scoreId: string;
+  title: string;
+  daysSince: number | null;
+  gapBpm: number | null;
+}
+
 /// 练习统计:每曲合计
 export interface PracticeStatRow {
   scoreId: string;
@@ -354,6 +373,7 @@ export const api = {
     }),
   list_practice_stats: () => invoke<PracticeStatRow[]>("list_practice_stats"),
   practice_daily: (days: number) => invoke<DailyPractice[]>("practice_daily", { days }),
+  practice_goals: () => invoke<PracticeGoals>("practice_goals"),
   practice_tempo: (scoreId: string, days: number) =>
     invoke<TempoRow[]>("practice_tempo", { scoreId, days }),
   list_tempo_stats: () => invoke<TempoStatRow[]>("list_tempo_stats"),

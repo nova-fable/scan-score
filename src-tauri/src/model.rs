@@ -180,6 +180,32 @@ pub struct BarMark {
     pub created_at: String,
 }
 
+/// 练习打卡总览（每日目标 + 连续天数 + 今日推荐）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeGoals {
+    /// 每日目标分钟（settings.practice_goal_min）
+    pub goal_min: i64,
+    /// 今日已练秒数
+    pub today_seconds: i64,
+    /// 连续达标天数（今天还没练满不算断——从今天或昨天往回数）
+    pub streak: i64,
+    /// 「今天该练哪首」推荐（最久没练优先，同久则距目标 BPM 最近者优先）
+    pub suggestions: Vec<PracticeSuggestion>,
+}
+
+/// 练习推荐：结构化理由字段，前端负责文案（推荐不黑盒）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeSuggestion {
+    pub score_id: String,
+    pub title: String,
+    /// 距上次练习的天数；None = 从未练过
+    pub days_since: Option<i64>,
+    /// 距目标 BPM 还差多少（未设目标或已达标 = None）
+    pub gap_bpm: Option<i64>,
+}
+
 /// 练习统计:每曲合计
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

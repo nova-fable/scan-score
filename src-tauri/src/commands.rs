@@ -10,7 +10,8 @@ use crate::db::now;
 use crate::import::{concat_images, natural_cmp};
 use crate::model::{
     AbSegment, BarMark, DailyPractice, Job, OmrProgressEvent, Playlist, PlaylistItem,
-    PracticeState, PracticeStatRow, Score, ScoreQuery, Setting, TempoRow, TempoStatRow,
+    PracticeGoals, PracticeState, PracticeStatRow, Score, ScoreQuery, Setting, TempoRow,
+    TempoStatRow,
 };
 use crate::omr::{self, AppState};
 use crate::{mxl, pdf};
@@ -565,6 +566,12 @@ pub fn list_practice_stats(state: Ctx) -> Result<Vec<PracticeStatRow>, String> {
 #[tauri::command]
 pub fn practice_daily(days: i64, state: Ctx) -> Result<Vec<DailyPractice>, String> {
     state.db.practice_daily(days).map_err(err)
+}
+
+/// 练习打卡总览：每日目标（settings.practice_goal_min，默认 15）+ 今日秒数 + streak + 推荐
+#[tauri::command]
+pub fn practice_goals(state: Ctx) -> Result<PracticeGoals, String> {
+    state.db.practice_goals().map_err(err)
 }
 
 // ---- 速度练习闭环 ----

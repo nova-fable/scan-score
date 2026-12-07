@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::model::{
-    AbSegment, BarMark, DailyPractice, Job, Playlist, PlaylistItem, PracticeState, PracticeStatRow,
-    Score, ScoreQuery, TempoRow, TempoStatRow,
+    AbSegment, BarMark, DailyPractice, Job, Playlist, PlaylistItem, PracticeGoals, PracticeState,
+    PracticeStatRow, PracticeSuggestion, Score, ScoreQuery, TempoRow, TempoStatRow,
 };
 
 /// 线程安全的数据库连接包装
@@ -847,6 +847,123 @@ impl Db {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// 练习打卡总览：目标分钟 + 今日秒数 + streak + 推荐
+    pub fn practice_goals(&self) -> Result<PracticeGoals, rusqlite::Error> {
+        let goal_min: i64 = self
+            .get_setting("practice_goal_min")?
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(15)
+            .max(0);
+        let today_seconds = {
+            let conn = self.0.lock().unwrap();
+            conn.query_row(
+                "SELECT COALESCE(SUM(seconds), 0) FROM practice_log WHERE date(played_at) = date('now')",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok(PracticeGoals {
+            goal_min,
+            today_seconds,
+            streak: self.practice_streak(goal_min * 60)?,
+            suggestions: self.practice_suggestions(3)?,
+        })
+    }
+
+    /// 连续达标天数：日秒数 >= goal_seconds（0/负 = 练过就算）算达标；
+    /// 今天还没练满时从昨天往回数（进行中不算断）。
+    pub fn practice_streak(&self, goal_seconds: i64) -> Result<i64, rusqlite::Error> {
+        let need = goal_seconds.max(1);
+        let by_day: std::collections::HashMap<String, i64> = {
+            let conn = self.0.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT date(played_at) AS day, SUM(seconds) FROM practice_log
+                 WHERE date(played_at) >= date('now', '-400 days')
+                 GROUP BY day",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut day = chrono::Utc::now().date_naive();
+        let mut streak = 0i64;
+        let mut first = true;
+        loop {
+            let secs = *by_day
+                .get(&day.format("%Y-%m-%d").to_string())
+                .unwrap_or(&0);
+            if secs >= need {
+                streak += 1;
+            } else if first {
+                // 今天还没练满：streak 从昨天往回数
+                first = false;
+                day -= chrono::Duration::days(1);
+                continue;
+            } else {
+                break;
+            }
+            first = false;
+            day -= chrono::Duration::days(1);
+        }
+        Ok(streak)
+    }
+
+    /// 「今天该练哪首」：最久没练优先，同久则距目标 BPM 最近（gap 最小）者优先
+    pub fn practice_suggestions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PracticeSuggestion>, rusqlite::Error> {
+        let rows = {
+            let conn = self.0.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title,
+                        MAX(pl.played_at) AS last_played,
+                        ps.target_bpm,
+                        (SELECT MAX(p2.bpm) FROM practice_log p2 WHERE p2.score_id = s.id) AS max_bpm
+                 FROM scores s
+                 LEFT JOIN practice_log pl ON pl.score_id = s.id
+                 LEFT JOIN practice_state ps ON ps.score_id = s.id
+                 WHERE s.status = 'ready'
+                 GROUP BY s.id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let today = chrono::Utc::now().date_naive();
+        let mut out: Vec<PracticeSuggestion> = rows
+            .into_iter()
+            .map(|(score_id, title, last, target, max_bpm)| {
+                let days_since = last
+                    .as_deref()
+                    .and_then(|s| chrono::NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok())
+                    .map(|d| (today - d).num_days());
+                let gap_bpm = match (target, max_bpm) {
+                    (Some(t), Some(m)) if m < t => Some(t - m),
+                    (Some(t), None) if t > 0 => Some(t), // 从没记过速度，全差值
+                    _ => None,
+                };
+                PracticeSuggestion { score_id, title, days_since, gap_bpm }
+            })
+            .collect();
+        // 排序键：天数降序（从未练过视为最大）→ gap 升序（无 gap 排后）→ 标题
+        out.sort_by(|a, b| {
+            b.days_since
+                .unwrap_or(i64::MAX)
+                .cmp(&a.days_since.unwrap_or(i64::MAX))
+                .then_with(|| a.gap_bpm.unwrap_or(i64::MAX).cmp(&b.gap_bpm.unwrap_or(i64::MAX)))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
     // ---- 歌单 ----
 
     pub fn create_playlist(&self, name: &str) -> Result<Playlist, rusqlite::Error> {
@@ -1241,5 +1358,84 @@ mod tests {
         db.set_ab_segment_target("seg1", Some(88)).unwrap();
         let segs = db.list_ab_segments("s1").unwrap();
         assert_eq!(segs[0].target_bpm, Some(88));
+    }
+
+    /// 往 practice_log 里造一条指定日期的记录（add_practice_log 只会写 now()）
+    fn log_at(db: &Db, score_id: &str, days_ago: i64, seconds: i64, bpm: Option<i64>) {
+        let played = (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339();
+        db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO practice_log (id, score_id, played_at, seconds, bpm) VALUES (?1,?2,?3,?4,?5)",
+                params![uuid::Uuid::new_v4().to_string(), score_id, played, seconds, bpm],
+            )
+            .unwrap();
+    }
+
+    /// streak：连续达标天数；今天没练满不算断（从昨天数），昨天断了就是 0
+    #[test]
+    fn test_practice_streak() {
+        let db = test_db("streak");
+        db.insert_score(&score("s1", "A", "ready")).unwrap();
+        // 目标 600s/天：昨天+前天达标，今天 0 → streak = 2
+        log_at(&db, "s1", 1, 700, None);
+        log_at(&db, "s1", 2, 700, None);
+        log_at(&db, "s1", 4, 700, None); // 4 天前达标但 3 天前断了
+        assert_eq!(db.practice_streak(600).unwrap(), 2);
+        // 今天练满 → 3
+        log_at(&db, "s1", 0, 700, None);
+        assert_eq!(db.practice_streak(600).unwrap(), 3);
+        // 提高目标到 2000 → 今天/昨天都不达标 → 0
+        assert_eq!(db.practice_streak(2000).unwrap(), 0);
+        // 目标 0 → 练过就算达标
+        assert_eq!(db.practice_streak(0).unwrap(), 3);
+        // 空库 → 0
+        let db2 = test_db("streak2");
+        assert_eq!(db2.practice_streak(600).unwrap(), 0);
+    }
+
+    /// 推荐排序：从未练过 > 最久没练；同天距目标 BPM 最近优先；非 ready 不推荐
+    #[test]
+    fn test_practice_suggestions() {
+        let db = test_db("suggest");
+        db.insert_score(&score("s1", "从没练过", "ready")).unwrap();
+        db.insert_score(&score("s2", "五天前-差距大", "ready")).unwrap();
+        db.insert_score(&score("s3", "五天前-差距小", "ready")).unwrap();
+        db.insert_score(&score("s4", "未识别", "imported")).unwrap();
+        db.insert_score(&score("s5", "今天练过", "ready")).unwrap();
+        log_at(&db, "s2", 5, 60, Some(100));
+        log_at(&db, "s3", 5, 60, Some(115));
+        log_at(&db, "s5", 0, 60, None);
+        for (id, target) in [("s2", 120i64), ("s3", 120)] {
+            db.set_practice_state(
+                id,
+                &PracticeState {
+                    speed: 1.0, volume: 1.0, loop_enabled: false, layout: "page".into(),
+                    scale: 1.0, ab_start: None, ab_end: None, metronome_enabled: false,
+                    metronome_volume: 1.5, count_in_enabled: false, target_bpm: Some(target),
+                    ladder_enabled: false, ladder_step: 2,
+                },
+            )
+            .unwrap();
+        }
+
+        let sg = db.practice_suggestions(3).unwrap();
+        assert_eq!(sg.len(), 3);
+        assert_eq!(sg[0].score_id, "s1");          // 从未练过最先
+        assert_eq!(sg[0].days_since, None);
+        assert_eq!(sg[1].score_id, "s3");          // 同 5 天：gap 5 < 20 在前
+        assert_eq!(sg[1].gap_bpm, Some(5));
+        assert_eq!(sg[2].score_id, "s2");
+        assert_eq!(sg[2].gap_bpm, Some(20));
+        assert!(!sg.iter().any(|s| s.score_id == "s4")); // 非 ready 排除
+
+        // goals 总览：默认目标 15min；今日 60s 未达标；streak 0
+        let g = db.practice_goals().unwrap();
+        assert_eq!(g.goal_min, 15);
+        assert_eq!(g.today_seconds, 60);
+        assert_eq!(g.streak, 0);
+        db.set_setting("practice_goal_min", "0").unwrap();
+        assert_eq!(db.practice_goals().unwrap().streak, 1); // s5 今天练过 → 达标
     }
 }

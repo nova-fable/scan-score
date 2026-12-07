@@ -110,6 +110,7 @@ pub fn run() {
             commands::add_practice_time,
             commands::list_practice_stats,
             commands::practice_daily,
+            commands::practice_goals,
             commands::practice_tempo,
             commands::list_tempo_stats,
             commands::set_segment_target,
