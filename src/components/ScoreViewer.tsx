@@ -100,6 +100,12 @@ export default function ScoreViewer({
   const [markBadges, setMarkBadges] = useState<
     { left: number; top: number; kind: "hard" | "note" | "target"; text: string }[]
   >([]);
+  /// 六线谱：活动音符的品/弦位置高亮框（noteHeadBounds，容器坐标）
+  const [noteHits, setNoteHits] = useState<
+    { left: number; top: number; width: number; height: number }[]
+  >([]);
+  /// 当前谱是否含弦乐器谱表（决定要不要开 TAB 行与音符高亮）
+  const stringedRef = useRef(false);
 
   // 初始化 api（一次）
   useEffect(() => {
@@ -138,10 +144,82 @@ export default function ScoreViewer({
     scroller.addEventListener("wheel", onWheel, { passive: false });
 
     api.scoreLoaded.on((score) => {
+      // 六线谱曲目（AI 转录的 alphaTex / GP）：弦乐器谱表开启原生 TAB 行渲染。
+      // alphaTex 的 fret.string 记法已经带品弦数据，缺的只是 showTablature 开关；
+      // 五线谱表保留（标准记谱 + TAB 双行，与 Guitar Pro 一致）
+      let stringed = false;
+      let flipped = false;
+      for (const t of score.tracks) {
+        for (const st of t.staves) {
+          if (st.isStringed) {
+            stringed = true;
+            if (!st.showTablature) {
+              st.showTablature = true;
+              flipped = true;
+            }
+          }
+        }
+      }
+      stringedRef.current = stringed;
+      if (flipped) api.render();
       cbRef.current?.onScoreLoaded?.(
         score,
         score.tracks.map((t) => ({ track: t, name: t.name })),
       );
+    });
+    // 播放中在 TAB 行的对应品/弦上高亮：activeBeatsChanged 需 includeNoteBounds（已开）。
+    // noteHeadBounds 指向标准谱音头，不是 TAB 行——品数字在 SVG 里是 <text>，
+    // 取「beat x 范围内、位于该 beat 音头下方」的数字/x 文本当作品数字
+    api.activeBeatsChanged.on((args) => {
+      const container = containerRef.current;
+      if (!stringedRef.current || !api.boundsLookup || !container) {
+        setNoteHits([]);
+        return;
+      }
+      const cRect = container.getBoundingClientRect();
+      const texts = Array.from(container.querySelectorAll<SVGTextElement>("svg text"))
+        .map((t) => {
+          const r = t.getBoundingClientRect();
+          // boundsLookup 是容器绝对坐标，getBoundingClientRect 是视口坐标——统一转容器坐标
+          return {
+            cx: r.left + r.width / 2 - cRect.left,
+            cy: r.top + r.height / 2 - cRect.top,
+            left: r.left - cRect.left,
+            top: r.top - cRect.top,
+            w: r.width,
+            h: r.height,
+            s: t.textContent ?? "",
+          };
+        })
+        .filter((g) => /^[\dx]+$/.test(g.s));
+      const hits: { left: number; top: number; width: number; height: number }[] = [];
+      for (const beat of args.activeBeats) {
+        const bb = api.boundsLookup.findBeat(beat);
+        if (!bb?.notes?.length) continue;
+        const x0 = bb.realBounds.x;
+        const x1 = x0 + bb.realBounds.w;
+        // 标准谱音头下缘 ≈ TAB 行上缘（Guitar Pro 布局标准谱在上、TAB 在下）
+        const stdBottom = Math.max(
+          ...bb.notes.filter((nb) => nb.note.isStringed).map((nb) => nb.noteHeadBounds.y + nb.noteHeadBounds.h),
+          -Infinity,
+        );
+        const glyphs = texts.filter(
+          (g) => g.cx >= x0 && g.cx <= x1 && (stdBottom === -Infinity || g.cy > stdBottom + 2),
+        );
+        if (glyphs.length > 0) {
+          for (const g of glyphs) {
+            hits.push({ left: g.left - 2, top: g.top - 1, width: g.w + 4, height: g.h + 2 });
+          }
+        } else {
+          // TAB-only 谱面：noteHeadBounds 本就指品数字，直接用它兜底
+          for (const nb of bb.notes) {
+            if (!nb.note.isStringed) continue;
+            const b = nb.noteHeadBounds;
+            hits.push({ left: b.x - 3, top: b.y - 1, width: b.w + 6, height: b.h + 2 });
+          }
+        }
+      }
+      setNoteHits(hits);
     });
     api.playerStateChanged.on((args) => {
       cbRef.current?.onPlayerState?.(args.state === synth.PlayerState.Playing);
@@ -312,6 +390,9 @@ export default function ScoreViewer({
           >
             {b.kind === "hard" ? "▲" : b.kind === "target" ? "◎" : "✎"}
           </div>
+        ))}
+        {noteHits.map((h, i) => (
+          <div key={`n${i}`} className="at-note-hi" style={h} />
         ))}
       </div>
     </div>

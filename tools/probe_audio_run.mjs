@@ -42,5 +42,12 @@ while (Date.now() < deadline) {
   if (/DONE|ERROR/.test(text)) break;
 }
 console.log(text);
+const shotPath = process.argv[4];
+if (shotPath) {
+  const shot = await send("Page.captureScreenshot", { format: "png" });
+  const { writeFileSync } = await import("fs");
+  writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+  console.log("screenshot:", shotPath);
+}
 ws.close();
 process.exit(/DONE/.test(text) ? 0 : 1);

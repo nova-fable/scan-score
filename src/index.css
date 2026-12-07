@@ -336,6 +336,15 @@ button {
   color: #d8d0b8;
   background: rgba(40, 44, 38, 0.85);
 }
+/* TAB 品/弦高亮：盖在品位数字上的烫金圆角块（自绘 overlay，同 follow-cursor 机制） */
+.at-viewer .at-note-hi {
+  position: absolute;
+  background: rgba(213, 184, 92, 0.4);
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(176, 141, 42, 0.6);
+  pointer-events: none;
+  z-index: 5;
+}
 .at-viewer svg {
   display: block;
   margin: 0 auto;
