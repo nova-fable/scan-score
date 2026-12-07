@@ -7,6 +7,7 @@ pub mod model;
 pub mod mxl;
 pub mod omr;
 pub mod pdf;
+pub mod review;
 pub mod tabdetect;
 pub mod vlm;
 
@@ -125,6 +126,7 @@ pub fn run() {
             commands::read_job_log,
             commands::save_alpha_tex,
             commands::save_score_xml,
+            commands::review_omr,
             commands::pick_backup_target,
             commands::pick_backup_source,
             commands::export_backup,

@@ -17,6 +17,11 @@ pub fn render_first_page(path: &Path, out_png: &Path) -> Result<(), String> {
     imp::render_first_page(path, out_png)
 }
 
+/// 渲染 PDF 任意页为 PNG（复核/对照用，width 为目标宽度像素）
+pub fn render_page(path: &Path, page_index: u32, width: u32, out_png: &Path) -> Result<(), String> {
+    imp::render_page(path, page_index, width, out_png)
+}
+
 /// 逐页页面尺寸（单位 pt，即 MediaBox 宽高）。拿不到时返回空表。
 ///
 /// 优先直接扫文件里的 `/MediaBox [x y w h]`（页面字典通常未压缩，跨平台、零依赖，
@@ -157,6 +162,46 @@ mod imp {
         }
     }
 
+    /// sips 只能渲染首页；逐页渲染走 PDFKit（osascript JXA 桥，系统内置、零外部依赖）。
+    /// 注意 `thumbnailOfSizeForBox` 按请求尺寸栅格化（不是缩略图缓存），width 给 2000 够 VLM 用。
+    const RENDER_PAGE_JXA: &str = r#"ObjC.import('Quartz'); ObjC.import('PDFKit'); ObjC.import('AppKit'); ObjC.import('Foundation');
+function run(argv) {
+  const pdfPath = argv[0], pageIndex = parseInt(argv[1]), outPath = argv[2], width = parseFloat(argv[3]);
+  const doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(pdfPath));
+  if (doc.isNil()) throw new Error('PDF 打开失败');
+  const page = doc.pageAtIndex(pageIndex);
+  if (page === undefined || page.isNil()) throw new Error('没有第 ' + (pageIndex+1) + ' 页（共 ' + doc.pageCount + ' 页）');
+  const img = page.thumbnailOfSizeForBox($.NSMakeSize(width, width * 20), $.kPDFDisplayBoxMediaBox);
+  const rep = $.NSBitmapImageRep.alloc.initWithData(img.TIFFRepresentation);
+  const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+  if (!png.writeToFileAtomically(outPath, true)) throw new Error('PNG 写入失败');
+}
+"#;
+
+    pub fn render_page(path: &Path, page_index: u32, width: u32, out_png: &Path) -> Result<(), String> {
+        let script = std::env::temp_dir().join("scanscore-render-page.js");
+        std::fs::write(&script, RENDER_PAGE_JXA).map_err(|e| format!("写入渲染脚本失败: {e}"))?;
+        let out = Command::new("osascript")
+            .arg("-l")
+            .arg("JavaScript")
+            .arg(&script)
+            .arg(path)
+            .arg(page_index.to_string())
+            .arg(out_png)
+            .arg(width.to_string())
+            .output()
+            .map_err(|e| format!("osascript 启动失败: {e}"))?;
+        if out.status.success() && out_png.exists() {
+            Ok(())
+        } else {
+            Err(format!(
+                "PDF 第 {} 页渲染失败: {}",
+                page_index + 1,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
     /// 兜底：mdls 取首页尺寸（Spotlight 索引；拿不到返回空表）
     pub fn page_sizes_fallback(path: &Path) -> Vec<(f64, f64)> {
         let mut sizes = Vec::new();
@@ -213,12 +258,19 @@ mod imp {
     }
 
     pub fn render_first_page(path: &Path, out_png: &Path) -> Result<(), String> {
+        render_page(path, 0, 800, out_png)
+    }
+
+    pub fn render_page(path: &Path, page_index: u32, width: u32, out_png: &Path) -> Result<(), String> {
         let pdfium = open(path)?;
         let doc = pdfium
             .load_pdf_from_file(path, None)
             .map_err(|e| e.to_string())?;
-        let page = doc.pages().get(0).map_err(|e| e.to_string())?;
-        let config = PdfRenderConfig::new().set_target_width(800);
+        let page = doc
+            .pages()
+            .get(page_index as u16)
+            .map_err(|e| e.to_string())?;
+        let config = PdfRenderConfig::new().set_target_width(width as i32);
         let bitmap = page
             .render_with_config(&config)
             .map_err(|e| e.to_string())?;
@@ -254,6 +306,15 @@ mod imp {
 
     pub fn render_first_page(_path: &Path, _out_png: &Path) -> Result<(), String> {
         Err("PDF 封面渲染暂不支持当前平台".into())
+    }
+
+    pub fn render_page(
+        _path: &Path,
+        _page_index: u32,
+        _width: u32,
+        _out_png: &Path,
+    ) -> Result<(), String> {
+        Err("PDF 逐页渲染暂不支持当前平台".into())
     }
 
     pub fn page_sizes_fallback(_path: &Path) -> Vec<(f64, f64)> {

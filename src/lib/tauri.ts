@@ -148,6 +148,41 @@ export interface MidiStatusEvent {
   error: string | null;
 }
 
+/// AI 复核：一条 VLM 报告的差异（小节号/谱表/拍点定位 + 修改建议）
+export interface ReviewDiff {
+  /// 全曲绝对小节号（1 起）
+  bar: number;
+  /// 谱表号（1 起）
+  staff: number | null;
+  /// 该谱表内第几个记号（1 起）
+  beat: number | null;
+  /// pitch | duration | to_rest | to_note | delete | other
+  kind: string;
+  detail: string;
+  from: string | null;
+  expected: string | null;
+}
+
+export interface ReviewOutcome {
+  diffs: ReviewDiff[];
+  /// 谱文小节总数
+  bars: number;
+  /// 送审图块数
+  chunks: number;
+  /// 有差异的小节数
+  barsWithDiffs: number;
+  /// 非致命问题
+  warnings: string[];
+}
+
+/// AI 复核进度事件（review://progress）
+export interface ReviewProgressEvent {
+  scoreId: string;
+  done: number;
+  total: number;
+  message: string;
+}
+
 /// 歌单
 export interface Playlist {
   id: string;
@@ -205,6 +240,8 @@ export const api = {
     invoke<Score>("save_alpha_tex", { scoreId, content }),
   saveScoreXml: (scoreId: string, content: string) =>
     invoke<Score>("save_score_xml", { scoreId, content }),
+  reviewOmr: (scoreId: string, scoreXml: string) =>
+    invoke<ReviewOutcome>("review_omr", { scoreId, scoreXml }),
   pickBackupTarget: () => invoke<string | null>("pick_backup_target"),
   pickBackupSource: () => invoke<string | null>("pick_backup_source"),
   exportBackup: (target: string) => invoke<void>("export_backup", { target }),
@@ -268,6 +305,8 @@ export const events = {
     listen<MidiNoteEvent>("midi://note", (ev) => cb(ev.payload)),
   onMidiStatus: (cb: (e: MidiStatusEvent) => void): Promise<UnlistenFn> =>
     listen<MidiStatusEvent>("midi://status", (ev) => cb(ev.payload)),
+  onReviewProgress: (cb: (e: ReviewProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<ReviewProgressEvent>("review://progress", (ev) => cb(ev.payload)),
 };
 
 /// 把曲库内文件读成 Uint8Array（alphaTab 加载用）

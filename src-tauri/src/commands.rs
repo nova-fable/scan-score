@@ -970,6 +970,55 @@ pub fn save_score_xml(score_id: String, content: String, state: Ctx) -> Result<S
 }
 
 
+// ---------------------------------------------------------------------------
+// AI 复核（VLM 对照原图审 OMR 结果，产出结构化差异；改谱走前端 score-edit）
+// ---------------------------------------------------------------------------
+
+/// 对一首 OMR 谱跑 VLM 复核。
+/// `score_xml` 由前端传入——必须是用户当前看到的归一化谱文（合并单 part 后那份），
+/// 保证差异里的小节号与前端 score-edit 上下文严格对齐。
+/// 进度经 review://progress 事件推送；复核失败只影响本次调用，不动 score 状态。
+#[tauri::command]
+pub async fn review_omr(
+    score_id: String,
+    score_xml: String,
+    state: Ctx<'_>,
+) -> Result<crate::review::ReviewOutcome, String> {
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let score = state
+            .db
+            .get_score(&score_id)
+            .map_err(err)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if score.status != "ready" {
+            return Err("谱面尚未识别完成，无法复核".to_string());
+        }
+        let app = state.app_handle.clone();
+        let sid = score_id.clone();
+        crate::review::review_score(
+            &state.db,
+            &state.data_dir,
+            &score,
+            &score_xml,
+            move |done, total, message| {
+                let _ = app.emit(
+                    "review://progress",
+                    crate::review::ReviewProgress {
+                        score_id: sid.clone(),
+                        done: done as i64,
+                        total: total as i64,
+                        message: message.to_string(),
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(err)?
+}
+
 /// 导出曲库备份 zip（用户经对话框选择位置）
 #[tauri::command]
 pub async fn export_backup(target: String, state: Ctx<'_>) -> Result<(), String> {

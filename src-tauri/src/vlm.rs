@@ -63,14 +63,20 @@ const SYSTEM_PROMPT: &str = r#"你是吉他六线谱(TAB)转录专家。把图�
 8. 忽略和弦指法图、歌词、指法标注
 9. 多行谱按顺序连续转录成一个整曲, 不要每个系统单独从头开始"#;
 
-/// 把图片交给 VLM 转录为 alphaTex。
+/// 通用 chat/completions 请求（图片/文本混排 user content）。
 ///
 /// 请求阶梯（自动降级，直到拿到有效答案或穷尽）：
 /// 1. 推理开启时：thinking=enabled + max_tokens 32768（推理型模型有充足预算边想边写）
 /// 2. 严格端点不认识 thinking 字段（400）：去掉该字段重试
 /// 3. 输出预算仍被思考耗尽（content 空且 finish=length）：thinking=disabled + 8192 重试
-pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, String> {
-    let data_url = encode_image_data_url(image_path)?;
+///
+/// `log_label` 只用于日志区分调用方。
+pub fn chat_completion(
+    cfg: &VlmConfig,
+    system_prompt: &str,
+    user_parts: Vec<serde_json::Value>,
+    log_label: &str,
+) -> Result<String, String> {
     let url = format!("{}/chat/completions", cfg.api_base);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
@@ -83,11 +89,8 @@ pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, Stri
             "temperature": 0.2,
             "max_tokens": max_tokens,
             "messages": [
-                { "role": "system", "content": SYSTEM_PROMPT },
-                { "role": "user", "content": [
-                    { "type": "image_url", "image_url": { "url": data_url } },
-                    { "type": "text", "text": "请把这张六线谱图转录为 alphaTex。" }
-                ]}
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_parts }
             ]
         });
         match thinking {
@@ -134,13 +137,13 @@ pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, Stri
                         }
                         Err(e) => {
                             last_err = format!("响应流中断 ({e})，第 {attempt}/3 次尝试");
-                            log::warn!("{last_err}");
+                            log::warn!("[{log_label}] {last_err}");
                         }
                     }
                 }
                 Err(e) => {
                     last_err = format!("请求失败 ({e})，第 {attempt}/3 次尝试");
-                    log::warn!("{last_err}");
+                    log::warn!("[{log_label}] {last_err}");
                 }
             }
             if attempt < 3 {
@@ -168,7 +171,7 @@ pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, Stri
             SendOutcome::Ok(text) => text,
             SendOutcome::BadRequest(text) => {
                 log::info!(
-                    "端点拒绝当前参数组合（thinking/max_tokens），降级到下一档: {}",
+                    "[{log_label}] 端点拒绝当前参数组合（thinking/max_tokens），降级到下一档: {}",
                     text.chars().take(150).collect::<String>()
                 );
                 continue;
@@ -182,7 +185,7 @@ pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, Stri
             .unwrap_or("")
             .trim();
         if !content.is_empty() {
-            return Ok(normalize_alpha_tex(content));
+            return Ok(content.to_string());
         }
         let finish = json["choices"][0]["finish_reason"].as_str().unwrap_or("?").to_string();
         last_err = Some(match finish.as_str() {
@@ -196,6 +199,21 @@ pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, Stri
         "{}——建议改用非推理模型（如 deepseek-chat / glm-4.6v），或在设置中关闭推理模式",
         last_err.unwrap_or_else(|| "所有请求档位均失败".into())
     ))
+}
+
+/// 把图片交给 VLM 转录为 alphaTex。
+pub fn transcribe_tab(image_path: &Path, cfg: &VlmConfig) -> Result<String, String> {
+    let data_url = encode_image_data_url(image_path)?;
+    let content = chat_completion(
+        cfg,
+        SYSTEM_PROMPT,
+        vec![
+            serde_json::json!({ "type": "image_url", "image_url": { "url": data_url } }),
+            serde_json::json!({ "type": "text", "text": "请把这张六线谱图转录为 alphaTex。" }),
+        ],
+        "tab",
+    )?;
+    Ok(normalize_alpha_tex(&content))
 }
 
 /// 拉取模型列表（OpenAI 兼容 GET /models；部分平台不支持则返回错误，前端回退手动输入）
@@ -300,10 +318,16 @@ pub fn looks_like_alpha_tex(text: &str) -> bool {
 
 /// 读取图片 → 缩放（限制宽度和大小）→ data URL（jpeg base64）
 fn encode_image_data_url(path: &Path) -> Result<String, String> {
+    let img = image::open(path).map_err(|e| format!("读取图片失败: {e}"))?;
+    dynamic_image_data_url(&img)
+}
+
+/// 内存图像 → 缩放 → data URL（jpeg base64）；复核裁片直接用
+pub fn dynamic_image_data_url(img: &image::DynamicImage) -> Result<String, String> {
     const MAX_WIDTH: u32 = 1600;
     const MAX_BYTES: usize = 3 * 1024 * 1024;
 
-    let mut img = image::open(path).map_err(|e| format!("读取图片失败: {e}"))?;
+    let mut img = img.clone();
     if img.width() > MAX_WIDTH {
         let h = ((img.height() as f64) * (MAX_WIDTH as f64 / img.width() as f64)).round() as u32;
         img = img.resize_exact(MAX_WIDTH, h.max(1), image::imageops::FilterType::Lanczos3);

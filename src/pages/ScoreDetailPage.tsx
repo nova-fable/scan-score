@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlphaTabApi, LayoutMode, midi, model } from "@coderline/alphatab";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, events, readAssetBytes, type MidiNoteEvent, type PracticeState, type Score } from "../lib/tauri";
+import { api, events, readAssetBytes, type MidiNoteEvent, type PracticeState, type ReviewDiff, type ReviewOutcome, type Score } from "../lib/tauri";
 import { analyzeSheetLayout, type SheetSystem } from "../lib/sheet-layout";
 import { parseScoreDocument } from "../lib/musicxml";
 import {
@@ -22,6 +22,7 @@ import {
   type JournalEntry,
   type NoteTarget,
 } from "../lib/score-edit";
+import { applyExpectedPitch, applyReviewDiff } from "../lib/review-apply";
 import {
   CLUSTER_WINDOW_MS,
   FollowAligner,
@@ -57,6 +58,16 @@ interface TrackInfo {
 const INSTRUMENT_LABEL: Record<string, string> = {
   piano: "钢琴",
   guitar: "吉他",
+  other: "其他",
+};
+
+/// 复核差异类型 → 中文标签（VLM 的 kind 字段值）
+const REVIEW_KIND_LABEL: Record<string, string> = {
+  pitch: "音高",
+  duration: "时值",
+  to_rest: "转休止",
+  to_note: "转音符",
+  delete: "多余音符",
   other: "其他",
 };
 
@@ -250,6 +261,10 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const enterNoteEdit = () => {
     const a = atApiRef.current;
     if (!asset.data || !scoreModelRef.current || !a) return;
+    if (reviewJournalRef.current.length > 0) {
+      showToast({ message: t("请先保存或放弃 AI 复核的修改，再进入修正模式") }, 6000);
+      return;
+    }
     const doc = parseScoreDocument(asset.data);
     if (!doc) {
       showToast({ message: t("无法解析 MusicXML,不能进入修正模式") }, 6000);
@@ -331,6 +346,159 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     rebuildNoteCtx();
   };
   undoNoteEditRef.current = undoNoteEdit;
+
+  // ---- AI 复核（VLM 对照原图审 OMR 结果）----
+  // 与音符纠错共用 score-edit 通道，但有自己的 EditContext/journal：
+  // 复核面板不开修正模式的点击选择。两条编辑通道互斥——复核有未保存修改时
+  // 不许进修正模式（否则两个 doc 改同一模型，保存会互相覆盖）。
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewRunning, setReviewRunning] = useState(false);
+  const [reviewProgress, setReviewProgress] = useState<{ done: number; total: number; message: string } | null>(null);
+  const [reviewOutcome, setReviewOutcome] = useState<ReviewOutcome | null>(null);
+  const [reviewApplied, setReviewApplied] = useState<Record<number, "ok" | string>>({});
+  const [confirmDiscardReview, setConfirmDiscardReview] = useState(false);
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewJournalCount, setReviewJournalCount] = useState(0);
+  const reviewCtxRef = useRef<EditContext | null>(null);
+  const reviewJournalRef = useRef<JournalEntry[]>([]);
+  const reviewAppliedRef = useRef<Record<number, "ok" | string>>({});
+  const reviewUnlistenRef = useRef<(() => void) | null>(null);
+
+  const markReviewApplied = (i: number, v: "ok" | string) => {
+    reviewAppliedRef.current = { ...reviewAppliedRef.current, [i]: v };
+    setReviewApplied(reviewAppliedRef.current);
+  };
+
+  const rebuildReviewCtx = () => {
+    const cur = reviewCtxRef.current;
+    if (!cur) return null;
+    const next = buildEditContext(cur.doc, cur.score);
+    reviewCtxRef.current = next;
+    return next;
+  };
+
+  const cleanupReview = () => {
+    reviewUnlistenRef.current?.();
+    reviewUnlistenRef.current = null;
+    reviewCtxRef.current = null;
+    reviewJournalRef.current = [];
+    reviewAppliedRef.current = {};
+    setReviewJournalCount(0);
+    setReviewRunning(false);
+    setReviewProgress(null);
+    setReviewOutcome(null);
+    setReviewApplied({});
+  };
+
+  const runReview = async () => {
+    if (noteEditOn) {
+      showToast({ message: t("请先退出修正模式再跑 AI 复核") }, 4000);
+      return;
+    }
+    if (!asset.data || !scoreModelRef.current || !atApi) return;
+    const doc = parseScoreDocument(asset.data);
+    if (!doc) {
+      showToast({ message: t("无法解析 MusicXML，不能复核") }, 6000);
+      return;
+    }
+    reviewCtxRef.current = buildEditContext(doc, scoreModelRef.current);
+    reviewJournalRef.current = [];
+    const xml = new XMLSerializer().serializeToString(doc);
+
+    setReviewOpen(true);
+    setReviewRunning(true);
+    setReviewProgress({ done: 0, total: 0, message: t("准备复核…") });
+    setReviewOutcome(null);
+    setReviewApplied({});
+
+    reviewUnlistenRef.current?.();
+    reviewUnlistenRef.current = await events
+      .onReviewProgress((e) => {
+        if (e.scoreId === scoreId) {
+          setReviewProgress({ done: e.done, total: e.total, message: e.message });
+        }
+      })
+      .then((u) => u)
+      .catch(() => null);
+
+    try {
+      const outcome = await api.reviewOmr(scoreId, xml);
+      setReviewOutcome(outcome);
+      if (outcome.diffs.length === 0 && outcome.warnings.length === 0) {
+        showToast({ message: t("复核完成：未发现差异") });
+      }
+    } catch (e) {
+      showToast({ message: `${t("复核失败")}:${String(e)}` }, 8000);
+      setReviewOutcome({ diffs: [], bars: 0, chunks: 0, barsWithDiffs: 0, warnings: [String(e)] });
+    } finally {
+      setReviewRunning(false);
+      setReviewProgress(null);
+    }
+  };
+
+  const applyDiff = (i: number, diff: ReviewDiff) => {
+    const ctx = reviewCtxRef.current;
+    if (!ctx || !atApi) return;
+    const res = applyReviewDiff(ctx, diff, atApi);
+    if ("error" in res) {
+      markReviewApplied(i, res.error);
+      return;
+    }
+    reviewJournalRef.current.push(...res.entries);
+    // 应用后映射变了（时值/删除都会改 beat 序列），必须重建 ctx 再定位下一条
+    const next = rebuildReviewCtx();
+    // 休止→音符的第二步：按 expected 音名校正默认音高
+    if (next && diff.kind.toLowerCase().includes("note")) {
+      const extra = applyExpectedPitch(next, diff, atApi);
+      if (extra) {
+        reviewJournalRef.current.push(extra);
+        rebuildReviewCtx();
+      }
+    }
+    setReviewJournalCount(reviewJournalRef.current.length);
+    markReviewApplied(i, "ok");
+  };
+
+  const applyAllDiffs = () => {
+    reviewOutcome?.diffs.forEach((d, i) => {
+      if (!reviewAppliedRef.current[i]) applyDiff(i, d);
+    });
+  };
+
+  const tryCloseReview = () => {
+    if (reviewJournalRef.current.length > 0) setConfirmDiscardReview(true);
+    else setReviewOpen(false);
+  };
+
+  const discardReview = () => {
+    setConfirmDiscardReview(false);
+    cleanupReview();
+    setReviewOpen(false);
+    setLoadKey((k) => k + 1); // 内存里的模型/DOM 已被改过，整体重载还原
+  };
+
+  const saveReview = async () => {
+    const ctx = reviewCtxRef.current;
+    if (!ctx || !s) return;
+    setSavingReview(true);
+    try {
+      const res = validateAndSerialize(ctx);
+      if (!res.ok) {
+        showToast({ message: `${t("保存被拦截")}:${res.error}` }, 8000);
+        return;
+      }
+      await api.saveScoreXml(scoreId, res.xml);
+      cleanupReview();
+      setReviewOpen(false);
+      setLoadKey((k) => k + 1);
+      queryClient.invalidateQueries({ queryKey: ["score", scoreId] });
+      showToast({ message: t("复核修改已保存，谱面已刷新") });
+    } catch (e) {
+      showToast({ message: `${t("保存失败")}:${String(e)}` }, 8000);
+    } finally {
+      setSavingReview(false);
+    }
+  };
 
   // 修正模式快捷键:Ctrl/Cmd+Z 撤销,Esc 收起浮层
   useEffect(() => {
@@ -1148,6 +1316,22 @@ ${body}
               {noteEditOn ? t("退出修正") : t("修正音符")}
             </button>
           )}
+          {canNoteEdit && s?.originalPath && (
+            <button
+              onClick={() => (reviewOpen ? setReviewOpen(false) : setReviewOpen(true))}
+              disabled={noteEditOn || reviewRunning}
+              aria-pressed={reviewOpen}
+              title={t("让 AI 对照原图复核识别结果")}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm disabled:opacity-50 ${
+                reviewOpen
+                  ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                  : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+              }`}
+            >
+              {t("AI 复核")}
+              {reviewRunning ? "…" : reviewJournalCount > 0 ? " •" : ""}
+            </button>
+          )}
           {isPlayable && (
             <ExportMenu
               onMidi={() => exportMidi()}
@@ -1474,6 +1658,164 @@ ${body}
                 {savingNoteEdits ? t("保存中…") : t("保存修正")}
                 {noteJournalCount > 0 && !savingNoteEdits ? " •" : ""}
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* AI 复核面板：右侧浮层，列出差异并逐条应用到 score-edit 通道 */}
+        {reviewOpen && (
+          <div className="pointer-events-none absolute inset-y-0 right-2 top-2 z-30 flex w-80 max-w-[45%]">
+            <div className="pointer-events-auto flex max-h-[calc(100%-16px)] w-full flex-col self-start overflow-hidden rounded-xl border border-hair bg-paper-bright/95 shadow-lg">
+              <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
+                <span className="text-xs font-semibold text-bind">{t("AI 复核")}</span>
+                {reviewProgress && reviewProgress.total > 0 && (
+                  <span className="text-[11px] text-bind/60">
+                    {reviewProgress.done}/{reviewProgress.total}
+                  </span>
+                )}
+                <span className="flex-1" />
+                {!reviewRunning && (
+                  <button
+                    onClick={runReview}
+                    className="rounded-md border border-hair-strong px-2 py-0.5 text-[11px] text-bind/70 hover:bg-paper-dim"
+                  >
+                    {reviewOutcome ? t("重新复核") : t("开始复核")}
+                  </button>
+                )}
+                <button
+                  onClick={tryCloseReview}
+                  aria-label={t("关闭")}
+                  className="rounded-md px-1 py-0.5 text-bind/60 hover:bg-paper-dim"
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
+                {reviewRunning && (
+                  <div className="py-3 text-xs text-bind/60">
+                    <div className="mb-1.5 h-1 overflow-hidden rounded-full bg-paper-dim">
+                      <div
+                        className="h-full bg-ink/70 transition-all"
+                        style={{
+                          width: `${
+                            reviewProgress && reviewProgress.total > 0
+                              ? (reviewProgress.done / reviewProgress.total) * 100
+                              : 4
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    {reviewProgress?.message ?? t("复核中…")}
+                  </div>
+                )}
+
+                {reviewOutcome && !reviewRunning && (
+                  <>
+                    <div className="mb-2 text-[11px] text-bind/60">
+                      {reviewOutcome.diffs.length > 0
+                        ? t("共 {n} 处差异（覆盖 {b} 个小节，{c} 个图块）", {
+                            n: String(reviewOutcome.diffs.length),
+                            b: String(reviewOutcome.barsWithDiffs),
+                            c: String(reviewOutcome.chunks),
+                          })
+                        : t("未发现差异（覆盖 {b} 个小节，{c} 个图块）", {
+                            b: String(reviewOutcome.bars),
+                            c: String(reviewOutcome.chunks),
+                          })}
+                    </div>
+                    {reviewOutcome.diffs.length > 0 && (
+                      <button
+                        onClick={applyAllDiffs}
+                        className="mb-2 w-full rounded-md bg-ink px-2 py-1 text-[11px] font-semibold text-paper hover:bg-ink-bright"
+                      >
+                        {t("全部应用")}
+                      </button>
+                    )}
+                    <ul className="space-y-1.5">
+                      {reviewOutcome.diffs.map((d, i) => {
+                        const state = reviewApplied[i];
+                        const applied = state === "ok";
+                        const failed = !!state && state !== "ok";
+                        return (
+                          <li
+                            key={i}
+                            className={`rounded-lg border px-2 py-1.5 text-[11px] ${
+                              applied
+                                ? "border-ink/30 bg-ink/5"
+                                : failed
+                                  ? "border-spot-fail/40 bg-spot-fail/5"
+                                  : "border-hair bg-paper-dim/40"
+                            }`}
+                          >
+                            <div className="flex items-baseline gap-1.5">
+                              <span className="shrink-0 font-semibold text-bind">
+                                {t("小节 {n}", { n: String(d.bar) })}
+                                {d.staff ? ` · ${t("谱表")} ${d.staff}` : ""}
+                                {d.beat ? ` · #${d.beat}` : ""}
+                              </span>
+                              <span className="rounded bg-paper-dim px-1 text-[10px] text-bind/60">
+                                {REVIEW_KIND_LABEL[d.kind] ?? d.kind}
+                              </span>
+                              <span className="flex-1" />
+                              {!applied && !failed && (
+                                <button
+                                  onClick={() => applyDiff(i, d)}
+                                  className="shrink-0 rounded border border-hair-strong px-1.5 text-bind/70 hover:bg-paper-dim"
+                                >
+                                  {t("应用")}
+                                </button>
+                              )}
+                              {applied && <span className="shrink-0 text-ink/60">{t("已应用")}</span>}
+                            </div>
+                            <div className="mt-0.5 text-bind/75">{d.detail}</div>
+                            {(d.from || d.expected) && (
+                              <div className="mt-0.5 font-mono text-[10px] text-bind/55">
+                                {d.from ?? "?"} → {d.expected ?? "?"}
+                              </div>
+                            )}
+                            {failed && <div className="mt-0.5 text-spot-fail/80">{state}</div>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {reviewOutcome.warnings.length > 0 && (
+                      <details className="mt-2 text-[10px] text-bind/50">
+                        <summary className="cursor-pointer">
+                          {t("{n} 条提示", { n: String(reviewOutcome.warnings.length) })}
+                        </summary>
+                        <ul className="mt-1 list-inside list-disc space-y-0.5">
+                          {reviewOutcome.warnings.map((w, i) => (
+                            <li key={i}>{w}</li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </>
+                )}
+
+                {!reviewRunning && !reviewOutcome && (
+                  <div className="py-3 text-xs leading-relaxed text-bind/60">
+                    {t("让 AI 对照原始扫描图逐小节复核识别结果，产出差异建议，确认后逐条应用到谱面。需要先配置 VLM 接口（与 AI 六线谱识别共用设置）。")}
+                  </div>
+                )}
+              </div>
+
+              {reviewJournalCount > 0 && (
+                <div className="flex items-center gap-1.5 border-t border-hair px-3 py-2">
+                  <span className="text-[11px] text-bind/60">
+                    {t("已应用 {n} 处", { n: String(reviewJournalCount) })}
+                  </span>
+                  <span className="flex-1" />
+                  <button
+                    onClick={saveReview}
+                    disabled={savingReview}
+                    className="rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-paper hover:bg-ink-bright disabled:opacity-50"
+                  >
+                    {savingReview ? t("保存中…") : t("保存修改")}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1822,6 +2164,16 @@ ${body}
           recognize.mutate();
         }}
         onCancel={() => setConfirmingRerecognize(false)}
+      />
+
+      {/* AI 复核脏退出守卫 */}
+      <ConfirmDialog
+        open={confirmDiscardReview}
+        title={t("放弃未保存的复核修改？")}
+        message={t("已应用的复核修改尚未保存，关闭后将丢失。")}
+        confirmLabel={t("放弃修改")}
+        onConfirm={discardReview}
+        onCancel={() => setConfirmDiscardReview(false)}
       />
 
       {/* 音符修正脏退出守卫 */}
