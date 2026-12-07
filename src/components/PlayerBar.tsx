@@ -80,6 +80,8 @@ interface Props {
   }) => void;
   /// 当前生效的已保存循环段落变化上报（练习日志按分段归因）
   onActiveSegmentChange?: (segmentId: string | null) => void;
+  /// 移调值变化上报（音频导出跟随当前移调）
+  onTransposeChange?: (semitones: number) => void;
 }
 
 function fmtTime(ms: number) {
@@ -132,6 +134,7 @@ export default function PlayerBar({
   onMidiDeviceChange,
   onPractice,
   onActiveSegmentChange,
+  onTransposeChange,
 }: Props) {
   const [speed, setSpeed] = useState(initialSpeed ?? 1);
   const [loop, setLoop] = useState(initialLoop ?? false);
@@ -514,6 +517,7 @@ export default function PlayerBar({
       }
     }
     api.player.applyTranspositionPitches(map);
+    onTransposeChange?.(semitones);
   };
   const toggleMetronome = () => {
     const next = !metronome;

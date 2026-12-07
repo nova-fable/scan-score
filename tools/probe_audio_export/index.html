@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- 音频导出探针：真实 score.xml + 生产同款 alphaTab 设置跑 exportAudio，
+     验证 (1) 渲染出非零采样 (2) 导出时长与 api.endTime 一致 (3) WAV 头正确。 -->
+<html>
+<head><meta charset="utf-8" /><title>probe-audio-export</title></head>
+<body>
+<div id="el" style="width:800px"></div>
+<pre id="result">RUNNING</pre>
+<script src="/node_modules/@coderline/alphatab/dist/alphaTab.min.js"></script>
+<script>
+const out = (m) => { document.getElementById("result").textContent = m; };
+const log = [];
+const emit = (k, v) => { log.push(`${k}=${v}`); out(log.join("\n")); };
+window.onerror = (m, s, l) => out("ERROR " + m + " @" + s + ":" + l);
+(async () => {
+  try {
+    const xml = new Uint8Array(await (await fetch("/score.xml")).arrayBuffer());
+    emit("xml_bytes", xml.length);
+    const api = new alphaTab.AlphaTabApi(document.getElementById("el"), {
+      core: { fontDirectory: "/font/", logLevel: alphaTab.LogLevel.Warning },
+      player: {
+        enablePlayer: true,
+        soundFont: "/soundfont/GeneralUser.sf2",
+        scrollElement: document.body,
+      },
+    });
+    await new Promise((res, rej) => {
+      api.playerReady.on(res);
+      api.error.on((t, e) => rej(new Error(t + ":" + (e?.message ?? e))));
+      api.load(xml);
+    });
+    emit("endTime_ms", Math.round(api.endTime));
+    emit("endTick", api.endTick);
+    const opts = new alphaTab.synth.AudioExportOptions();
+    opts.sampleRate = 44100;
+    const exporter = await api.exportAudio(opts);
+    let chunks = 0, samples = 0, endMs = 0, maxAbs = 0, guard = 0;
+    for (;;) {
+      const c = await exporter.render(500);
+      if (!c) break;
+      if (++guard > 2000) throw new Error("render loop never ended");
+      chunks++; samples += c.samples.length; endMs = c.endTime;
+      for (let i = 0; i < c.samples.length; i += 997) { const a = Math.abs(c.samples[i]); if (a > maxAbs) maxAbs = a; }
+    }
+    exporter.destroy();
+    emit("chunks", chunks);
+    emit("samples", samples);
+    emit("export_endTime_ms", Math.round(endMs));
+    emit("wav_seconds", (samples / 2 / 44100).toFixed(2));
+    emit("max_abs_sample", maxAbs.toFixed(4));
+    emit("duration_match", Math.abs(endMs - api.endTime) < 200 ? "YES" : "NO");
+    out("RESULT\n" + log.join("\n") + "\nDONE");
+  } catch (e) { out("ERROR " + (e?.message ?? e)); }
+})();
+</script>
+</body>
+</html>

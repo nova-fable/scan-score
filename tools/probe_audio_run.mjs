@@ -1,0 +1,46 @@
+// CDP 驱动 headless Chrome 跑 tools/probe_audio_export/index.html，轮询 #result 文本。
+// 用法: node tools/probe_audio_run.mjs [url] [timeout_ms]
+const url = process.argv[2] ?? "http://localhost:8931/index.html";
+const timeoutMs = Number(process.argv[3] ?? 180000);
+
+const list = await (await fetch("http://localhost:9222/json")).json();
+let page = list.find((t) => t.type === "page");
+if (!page) {
+  const t = await (await fetch("http://localhost:9222/json/new?about:blank", { method: "PUT" })).json();
+  page = t;
+}
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+let id = 0;
+const pending = new Map();
+const send = (method, params = {}) =>
+  new Promise((res, rej) => {
+    const mid = ++id;
+    pending.set(mid, { res, rej });
+    ws.send(JSON.stringify({ id: mid, method, params }));
+  });
+ws.onmessage = (ev) => {
+  const m = JSON.parse(ev.data);
+  if (m.id && pending.has(m.id)) {
+    const p = pending.get(m.id);
+    pending.delete(m.id);
+    m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result);
+  }
+};
+await new Promise((res) => (ws.onopen = res));
+await send("Page.enable");
+await send("Page.navigate", { url });
+
+const deadline = Date.now() + timeoutMs;
+let text = "";
+while (Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 2000));
+  const r = await send("Runtime.evaluate", {
+    expression: `document.getElementById("result")?.textContent ?? ""`,
+    returnByValue: true,
+  });
+  text = r.result?.value ?? "";
+  if (/DONE|ERROR/.test(text)) break;
+}
+console.log(text);
+ws.close();
+process.exit(/DONE/.test(text) ? 0 : 1);

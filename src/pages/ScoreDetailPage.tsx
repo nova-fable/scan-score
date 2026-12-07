@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlphaTabApi, LayoutMode, midi, model } from "@coderline/alphatab";
+import { AlphaTabApi, LayoutMode, midi, model, synth } from "@coderline/alphatab";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, events, readAssetBytes, type BarMark, type MidiNoteEvent, type PracticeState, type ReviewDiff, type ReviewOutcome, type Score } from "../lib/tauri";
 import { analyzeSheetLayout, type SheetSystem } from "../lib/sheet-layout";
@@ -31,6 +31,7 @@ import {
   type FollowStatus,
 } from "../lib/score-follow";
 import { WaitGate } from "../lib/wait-gate";
+import { encodeWav } from "../lib/wav-encode";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
@@ -154,6 +155,10 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     queryFn: () => api.getPracticeState(scoreId),
   });
   const atApiRef = useRef<AlphaTabApi | null>(null);
+  /// 当前移调（PlayerBar 上报，音频导出跟随）
+  const transposeRef = useRef(0);
+  /// 音频导出渲染进度（null = 未在导出）
+  const [audioPct, setAudioPct] = useState<number | null>(null);
   const practiceRef = useRef<PracticeState | null>(null);
   // 打印导出用:包住 ScoreViewer 以便收集渲染好的谱面 SVG
   const viewerRef = useRef<HTMLDivElement | null>(null);
@@ -979,6 +984,71 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
   };
 
+  /// 导出 WAV：alphaTab exportAudio 分块渲染 → 拼接 → 16-bit PCM WAV。
+  /// 跟随当前移调 / 音量 / 节拍器 / 静音 / A-B 段设置；播放器自身速度不参与离线渲染（导出为原速）。
+  const exportAudio = async () => {
+    const a = atApiRef.current;
+    const player = a?.player;
+    if (!a || !player || audioPct !== null) return;
+    a.pause();
+    setAudioPct(0);
+    try {
+      const opts = new synth.AudioExportOptions();
+      opts.sampleRate = 44100;
+      opts.masterVolume = player.masterVolume;
+      opts.metronomeVolume = player.metronomeVolume;
+      if (player.playbackRange) opts.playbackRange = player.playbackRange;
+      const semis = transposeRef.current;
+      if (semis !== 0) {
+        const map = new Map<number, number>();
+        for (const { track } of tracks) {
+          const ch = track.playbackInfo.primaryChannel;
+          if (ch != null && ch !== 9) map.set(track.index, semis);
+        }
+        opts.trackTranspositionPitches = map;
+      }
+      const vols = new Map<number, number>();
+      for (const { track, muted } of tracks) if (muted) vols.set(track.index, 0);
+      if (vols.size > 0) opts.trackVolume = vols;
+
+      const exporter = await a.exportAudio(opts);
+      const chunks: Float32Array[] = [];
+      let total = 0;
+      let endMs = 0;
+      for (;;) {
+        const c = await exporter.render(1000);
+        if (!c) break;
+        chunks.push(c.samples);
+        total += c.samples.length;
+        endMs = c.endTime;
+        setAudioPct(Math.min(99, Math.round((c.currentTime / Math.max(1, c.endTime)) * 100)));
+      }
+      exporter.destroy();
+      if (total === 0) {
+        showToast({ message: t("音频导出失败：没有渲染出任何采样") });
+        return;
+      }
+      const samples = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        samples.set(c, off);
+        off += c.length;
+      }
+      const wav = encodeWav(samples, opts.sampleRate);
+      const target = await api.pickSavePath(`${safeName(s?.title ?? "score")}.wav`, "wav");
+      if (target) {
+        await api.writeExportBytes(target, wav);
+        showToast({
+          message: t("音频已导出") + ` · ${(endMs / 1000).toFixed(1)}s → ${target.split("/").pop()}`,
+        });
+      }
+    } catch (e) {
+      showToast({ message: t("音频导出失败") + `：${e instanceof Error ? e.message : e}` });
+    } finally {
+      setAudioPct(null);
+    }
+  };
+
   const exportSource = async () => {
     if (!s) return;
     // 扩展名按实际落盘文件推导:六线谱 AI 转录产物是 .atx(alphaTex),此前一律 .xml 会导出错误后缀
@@ -1569,6 +1639,8 @@ ${body}
           {isPlayable && (
             <ExportMenu
               onMidi={() => exportMidi()}
+              onAudio={() => exportAudio()}
+              audioPct={audioPct}
               onSource={() => exportSource()}
               sourceLabel={
                 s?.sourceType === "gp"
@@ -2296,6 +2368,9 @@ ${body}
           initialLadderOn={practice.data?.ladderEnabled}
           initialLadderStep={practice.data?.ladderStep}
           onActiveSegmentChange={onActiveSegmentChange}
+          onTransposeChange={(v) => {
+            transposeRef.current = v;
+          }}
           onToggleMute={(track) => {
             if (!atApi) return;
             const current = tracks.find((t) => t.track.index === track.index);
@@ -2710,7 +2785,19 @@ function OriginalMenu({
 }
 
 /// 导出下拉菜单（收拢 MIDI / 乐谱源文件两个入口）
-function ExportMenu({ onMidi, onSource, sourceLabel }: { onMidi: () => void; onSource: () => void; sourceLabel: string }) {
+function ExportMenu({
+  onMidi,
+  onAudio,
+  audioPct,
+  onSource,
+  sourceLabel,
+}: {
+  onMidi: () => void;
+  onAudio: () => void;
+  audioPct: number | null;
+  onSource: () => void;
+  sourceLabel: string;
+}) {
   const t = useT();
   const [open, setOpen] = useState(false);
   useDismissOnEsc(open, () => setOpen(false));
@@ -2745,6 +2832,17 @@ function ExportMenu({ onMidi, onSource, sourceLabel }: { onMidi: () => void; onS
               className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim"
             >
               {t("导出 MIDI")}
+            </button>
+            <button
+              role="menuitem"
+              disabled={audioPct !== null}
+              onClick={() => {
+                setOpen(false);
+                onAudio();
+              }}
+              className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim disabled:opacity-50"
+            >
+              {audioPct === null ? t("导出音频 (WAV)") : t("渲染音频中") + ` ${audioPct}%`}
             </button>
             <button
               role="menuitem"
