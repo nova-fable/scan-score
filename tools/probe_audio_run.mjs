@@ -42,6 +42,16 @@ while (Date.now() < deadline) {
   if (/DONE|ERROR/.test(text)) break;
 }
 console.log(text);
+const dumpPath = process.argv[5];
+if (dumpPath) {
+  const r = await send("Runtime.evaluate", {
+    expression: `window.__mp3_b64 ?? ""`,
+    returnByValue: true,
+  });
+  const { writeFileSync } = await import("fs");
+  writeFileSync(dumpPath, Buffer.from(r.result?.value ?? "", "base64"));
+  console.log("dumped:", dumpPath, Buffer.from(r.result?.value ?? "", "base64").length, "bytes");
+}
 const shotPath = process.argv[4];
 if (shotPath) {
   const shot = await send("Page.captureScreenshot", { format: "png" });

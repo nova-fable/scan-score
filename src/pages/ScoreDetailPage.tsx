@@ -32,6 +32,7 @@ import {
 } from "../lib/score-follow";
 import { WaitGate } from "../lib/wait-gate";
 import { encodeWav } from "../lib/wav-encode";
+import { wavToMp3 } from "../lib/mp3-encode";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
@@ -159,6 +160,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const transposeRef = useRef(0);
   /// 音频导出渲染进度（null = 未在导出）
   const [audioPct, setAudioPct] = useState<number | null>(null);
+  const [audioEncoding, setAudioEncoding] = useState(false);
   const practiceRef = useRef<PracticeState | null>(null);
   // 打印导出用:包住 ScoreViewer 以便收集渲染好的谱面 SVG
   const viewerRef = useRef<HTMLDivElement | null>(null);
@@ -984,12 +986,13 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
   };
 
-  /// 导出 WAV：alphaTab exportAudio 分块渲染 → 拼接 → 16-bit PCM WAV。
+  /// 导出 WAV/MP3：alphaTab exportAudio 分块渲染 → 拼接 → 16-bit PCM WAV
+  /// （MP3 再走 ffmpeg.wasm libmp3lame）。
   /// 跟随当前移调 / 音量 / 节拍器 / 静音 / A-B 段设置；播放器自身速度不参与离线渲染（导出为原速）。
-  const exportAudio = async () => {
+  const exportAudio = async (format: "wav" | "mp3") => {
     const a = atApiRef.current;
     const player = a?.player;
-    if (!a || !player || audioPct !== null) return;
+    if (!a || !player || audioPct !== null || audioEncoding) return;
     a.pause();
     setAudioPct(0);
     try {
@@ -1035,9 +1038,20 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         off += c.length;
       }
       const wav = encodeWav(samples, opts.sampleRate);
-      const target = await api.pickSavePath(`${safeName(s?.title ?? "score")}.wav`, "wav");
+      let bytes: Uint8Array = wav;
+      if (format === "mp3") {
+        setAudioEncoding(true);
+        try {
+          bytes = await wavToMp3(wav, (r) =>
+            setAudioPct(Math.min(99, Math.round(r * 100))),
+          );
+        } finally {
+          setAudioEncoding(false);
+        }
+      }
+      const target = await api.pickSavePath(`${safeName(s?.title ?? "score")}.${format}`, format);
       if (target) {
-        await api.writeExportBytes(target, wav);
+        await api.writeExportBytes(target, bytes);
         showToast({
           message: t("音频已导出") + ` · ${(endMs / 1000).toFixed(1)}s → ${target.split("/").pop()}`,
         });
@@ -1639,8 +1653,9 @@ ${body}
           {isPlayable && (
             <ExportMenu
               onMidi={() => exportMidi()}
-              onAudio={() => exportAudio()}
+              onAudio={exportAudio}
               audioPct={audioPct}
+              audioEncoding={audioEncoding}
               onSource={() => exportSource()}
               sourceLabel={
                 s?.sourceType === "gp"
@@ -2789,18 +2804,23 @@ function ExportMenu({
   onMidi,
   onAudio,
   audioPct,
+  audioEncoding,
   onSource,
   sourceLabel,
 }: {
   onMidi: () => void;
-  onAudio: () => void;
+  onAudio: (format: "wav" | "mp3") => void;
   audioPct: number | null;
+  audioEncoding: boolean;
   onSource: () => void;
   sourceLabel: string;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   useDismissOnEsc(open, () => setOpen(false));
+  const audioBusy = audioPct !== null || audioEncoding;
+  const audioLabel = (idle: string) =>
+    audioPct === null ? idle : audioEncoding ? t("MP3 编码中") + ` ${audioPct}%` : t("渲染音频中") + ` ${audioPct}%`;
   return (
     <div className="relative shrink-0">
       <button
@@ -2835,14 +2855,25 @@ function ExportMenu({
             </button>
             <button
               role="menuitem"
-              disabled={audioPct !== null}
+              disabled={audioBusy}
               onClick={() => {
                 setOpen(false);
-                onAudio();
+                onAudio("wav");
               }}
               className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim disabled:opacity-50"
             >
-              {audioPct === null ? t("导出音频 (WAV)") : t("渲染音频中") + ` ${audioPct}%`}
+              {audioLabel(t("导出音频 (WAV)"))}
+            </button>
+            <button
+              role="menuitem"
+              disabled={audioBusy}
+              onClick={() => {
+                setOpen(false);
+                onAudio("mp3");
+              }}
+              className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim disabled:opacity-50"
+            >
+              {audioLabel(t("导出音频 (MP3)"))}
             </button>
             <button
               role="menuitem"

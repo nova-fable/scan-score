@@ -1,0 +1,108 @@
+<!doctype html>
+<!-- P8-MP3 探针：真实 score.xml → exportAudio 渲染 → WAV(复刻生产编码器) → ffmpeg.wasm MP3
+     验证：(1) ffmpeg.wasm 在本环境可加载可编码 (2) MP3 可解码、时长 == api.endTime (3) 字节可落盘 -->
+<html>
+<head><meta charset="utf-8" /><title>probe-mp3</title></head>
+<body>
+<div id="el" style="width:800px"></div>
+<pre id="result">RUNNING</pre>
+<script src="/node_modules/@coderline/alphatab/dist/alphaTab.min.js"></script>
+<script>
+const out = (m) => { document.getElementById("result").textContent = m; };
+const log = [];
+const emit = (k, v) => { log.push(`${k}=${v}`); out(log.join("\n")); };
+window.onerror = (m, s, l) => out("ERROR " + m + " @" + s + ":" + l);
+
+// —— 复刻 src/lib/wav-encode.ts ——
+function encodeWav(samples, sampleRate, channels = 2) {
+  const bytesPerSample = 2, blockAlign = channels * bytesPerSample;
+  const dataSize = samples.length * bytesPerSample;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); view.setUint32(4, 36 + dataSize, true); w(8, "WAVE"); w(12, "fmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true); view.setUint16(34, 16, true);
+  w(36, "data"); view.setUint32(40, dataSize, true);
+  let o = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(o, Math.round(v < 0 ? v * 0x8000 : v * 0x7fff), true); o += 2;
+  }
+  return new Uint8Array(buffer);
+}
+
+(async () => {
+  try {
+    const xml = new Uint8Array(await (await fetch("score.xml")).arrayBuffer());
+    const api = new alphaTab.AlphaTabApi(document.getElementById("el"), {
+      core: { fontDirectory: "/font/", logLevel: alphaTab.LogLevel.Warning },
+      player: { enablePlayer: true, soundFont: "/soundfont/GeneralUser.sf2" },
+    });
+    await new Promise((res, rej) => {
+      api.playerReady.on(res);
+      api.error.on((e) => rej(new Error(e?.message ?? e)));
+      api.load(xml);
+    });
+    emit("endTime_ms", Math.round(api.endTime));
+
+    // —— 渲染（与生产 exportAudio 相同路径）——
+    const opts = new alphaTab.synth.AudioExportOptions();
+    opts.sampleRate = 44100;
+    opts.masterVolume = api.player.masterVolume;
+    const exporter = await api.exportAudio(opts);
+    const chunks = []; let total = 0, endMs = 0;
+    for (;;) {
+      const c = await exporter.render(1000);
+      if (!c) break;
+      chunks.push(c.samples); total += c.samples.length; endMs = c.endTime;
+    }
+    exporter.destroy();
+    const samples = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) { samples.set(c, off); off += c.length; }
+    emit("render_endTime_ms", Math.round(endMs));
+    emit("wav_samples", total);
+    const wav = encodeWav(samples, 44100);
+    emit("wav_bytes", wav.length);
+
+    // —— ffmpeg.wasm（复刻 src/lib/mp3-encode.ts 的加载参数）——
+    const { FFmpeg } = await import("/node_modules/@ffmpeg/ffmpeg/dist/esm/index.js");
+    const ff = new FFmpeg();
+    const t0 = performance.now();
+    await ff.load({ coreURL: "/ffmpeg/ffmpeg-core.js", wasmURL: "/ffmpeg/ffmpeg-core.wasm" });
+    emit("ffmpeg_load_ms", Math.round(performance.now() - t0));
+    await ff.writeFile("in.wav", wav);
+    const t1 = performance.now();
+    const code = await ff.exec(["-i", "in.wav", "-codec:a", "libmp3lame", "-q:a", "4", "out.mp3"]);
+    emit("exec_code", code);
+    emit("mp3_encode_ms", Math.round(performance.now() - t1));
+    const mp3 = await ff.readFile("out.mp3");
+    emit("mp3_bytes", mp3.length);
+    emit("mp3_head", [...mp3.slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join(""));
+
+    // —— 解码验证时长 ——
+    const ctx = new OfflineAudioContext(2, 44100, 44100);
+    const copy = mp3.slice().buffer;
+    const decoded = await ctx.decodeAudioData(copy);
+    emit("mp3_decoded_ms", Math.round(decoded.duration * 1000));
+    const drift = Math.abs(decoded.duration * 1000 - endMs);
+    emit("duration_drift_ms", Math.round(drift));
+    emit("verdict", drift < 3000 ? "OK" : "DRIFT");
+
+    // 让 runner 把 mp3 抠出来落盘做 afinfo 验证
+    let bin = "";
+    const CH = 32768;
+    for (let i = 0; i < mp3.length; i += CH) {
+      const sub = mp3.subarray(i, i + CH);
+      for (let j = 0; j < sub.length; j++) bin += String.fromCharCode(sub[j]);
+    }
+    window.__mp3_b64 = btoa(bin);
+
+    out("RESULT\n" + log.join("\n") + "\nDONE");
+  } catch (e) { out("ERROR " + (e?.message ?? e)); }
+})();
+</script>
+</body>
+</html>
