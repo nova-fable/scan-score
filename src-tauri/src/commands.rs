@@ -1019,6 +1019,34 @@ pub async fn review_omr(
     .map_err(err)?
 }
 
+/// 原图↔数字谱对照：每个小节在原图上的像素矩形（页面图含在返回值里，
+/// PDF 谱渲染到 scores/<id>/renders/ 持久化）。bar_count 由前端给
+/// 谱面模型的 masterBars.length；0 时回落到谱文摘要数。
+#[tauri::command]
+pub async fn score_bar_map(
+    score_id: String,
+    bar_count: i64,
+    staves: i64,
+    state: Ctx<'_>,
+) -> Result<crate::review::BarMap, String> {
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let score = state
+            .db
+            .get_score(&score_id)
+            .map_err(err)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        crate::review::bar_map(
+            &state.data_dir,
+            &score,
+            bar_count.max(0) as usize,
+            staves.max(0) as usize,
+        )
+    })
+    .await
+    .map_err(err)?
+}
+
 /// 导出曲库备份 zip（用户经对话框选择位置）
 #[tauri::command]
 pub async fn export_backup(target: String, state: Ctx<'_>) -> Result<(), String> {

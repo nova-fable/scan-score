@@ -34,6 +34,7 @@ import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
 import ScoreViewer, { type FollowMode } from "../components/ScoreViewer";
+import OriginalSyncPanel from "../components/OriginalSyncPanel";
 import PlayerBar from "../components/PlayerBar";
 import ConfirmDialog from "../components/ConfirmDialog";
 import {
@@ -95,6 +96,9 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const [atApi, setAtApi] = useState<AlphaTabApi | null>(null);
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState({ currentTimeMs: 0, endTimeMs: 0 });
+  /// 播放中的当前小节（masterBar.index，0 起）；对照面板同步高亮用
+  const [currentBar, setCurrentBar] = useState<number | null>(null);
+  const currentBarRef = useRef<number | null>(null);
   const [tracks, setTracks] = useState<TrackInfo[]>([]);
   const [loadKey, setLoadKey] = useState(0); // 重新识别后强制重载
   const scoreModelRef = useRef<model.Score | null>(null);
@@ -972,7 +976,6 @@ ${body}
   // 原图对照（pdf/png 源；多页合并曲谱支持翻页）
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [pageIndex, setPageIndex] = useState(0);
   const [logText, setLogText] = useState<string | null>(null);
   const [showLog, setShowLog] = useState(false);
 
@@ -1055,10 +1058,7 @@ ${body}
     };
   }, [playing, isPlayable, scoreId]);
   const pages = s?.pages ?? [];
-  const originalAssetPath =
-    pages.length > 0
-      ? (pages[Math.min(pageIndex, pages.length - 1)] ?? null)
-      : (s?.originalPath ?? null);
+  const originalAssetPath = pages[0] ?? s?.originalPath ?? null;
   useEffect(() => {
     if (!originalAssetPath || !["png", "jpg", "pdf"].includes(s?.sourceType ?? "")) return;
     let url: string | null = null;
@@ -1425,7 +1425,26 @@ ${body}
                   }
                 },
                 onPlayerState: setPlaying,
-                onPosition: (currentTimeMs, endTimeMs) => setPosition({ currentTimeMs, endTimeMs }),
+                onPosition: (currentTimeMs, endTimeMs, currentTick) => {
+                  setPosition({ currentTimeMs, endTimeMs });
+                  // tick → 当前小节（tickCache 处理重复/跳转）；只在小节变化时 setState
+                  const a = atApiRef.current;
+                  const sc = scoreModelRef.current;
+                  if (!a || !sc) return;
+                  try {
+                    const hit = a.tickCache?.findBeat(
+                      new Set(sc.tracks.map((_, i) => i)),
+                      currentTick,
+                    );
+                    const bar = hit?.beat?.voice?.bar?.masterBar?.index ?? null;
+                    if (bar !== currentBarRef.current) {
+                      currentBarRef.current = bar;
+                      setCurrentBar(bar);
+                    }
+                  } catch {
+                    // tickCache 还没就绪（刚加载/换谱）：保持上次位置
+                  }
+                },
                 onFinished: () => {
                   setPlaying(false);
                   // 连播队列:歌单「连播」进入后,播完自动切下一首
@@ -1755,7 +1774,7 @@ ${body}
                                 {d.beat ? ` · #${d.beat}` : ""}
                               </span>
                               <span className="rounded bg-paper-dim px-1 text-[10px] text-bind/60">
-                                {REVIEW_KIND_LABEL[d.kind] ?? d.kind}
+                                {t(REVIEW_KIND_LABEL[d.kind] ?? d.kind)}
                               </span>
                               <span className="flex-1" />
                               {!applied && !failed && (
@@ -1820,66 +1839,32 @@ ${body}
           </div>
         )}
 
-        {/* 原图对照层 */}
+        {/* 原图对照层：播放位置同步高亮当前小节；版面分析失败时兜底为静态图/PDF */}
         {showOriginal && originalUrl && (
-          <div className="max-h-[40%] shrink-0 overflow-auto border-t border-hair bg-paper-dim/70 p-3">
-            <div className="mb-1 flex items-center gap-2 text-xs text-bind/60">
-              <span>{t("原图对照")}</span>
-              {pages.length > 1 && (
-                <span className="flex items-center gap-1">
-                  <button
-                    onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
-                    disabled={pageIndex === 0}
-                    aria-label={t("上一页")}
-                    className="rounded border border-hair-strong px-1.5 py-0.5 disabled:opacity-40"
-                  >
-                    <IconCaretLeft size={11} />
-                  </button>
-                  <span>
-                    {t("第 {a} / {b} 页", {
-                      a: Math.min(pageIndex, pages.length - 1) + 1,
-                      b: pages.length,
-                    })}
-                  </span>
-                  <button
-                    onClick={() => setPageIndex((p) => Math.min(pages.length - 1, p + 1))}
-                    disabled={pageIndex >= pages.length - 1}
-                    aria-label={t("下一页")}
-                    className="rounded border border-hair-strong px-1.5 py-0.5 disabled:opacity-40"
-                  >
-                    <IconCaretRight size={11} />
-                  </button>
-                </span>
-              )}
-              <span className="flex-1" />
-              <button
-                onClick={() => setInvertScanOverride(!invertScan)}
-                aria-pressed={invertScan}
-                title="反色显示扫描件（夜读时黑纸白墨）"
-                className={`rounded border px-1.5 py-0.5 ${
-                  invertScan
-                    ? "border-ink/60 bg-ink/10 font-semibold text-ink"
-                    : "border-hair-strong text-bind/60 hover:bg-paper-dim"
-                }`}
-              >
-                反色
-              </button>
-            </div>
-            {originalAssetPath?.toLowerCase().endsWith(".pdf") ? (
-              // 固定 208px：始终小于对照区最大高（min 窗约 212px），消除 iframe 嵌套双滚条
-              <iframe
-                src={originalUrl}
-                className={`h-52 w-full rounded border border-hair bg-paper-bright ${invertScan ? "scan-invert" : ""}`}
-                title="原图"
-              />
-            ) : (
-              <img
-                src={originalUrl}
-                alt="原图"
-                className={`mx-auto max-w-full ${invertScan ? "scan-invert" : ""}`}
-              />
-            )}
-          </div>
+          <OriginalSyncPanel
+            scoreId={scoreId}
+            barCount={scoreModelRef.current?.masterBars.length ?? 0}
+            staves={scoreModelRef.current?.tracks[0]?.staves.length ?? 0}
+            currentBar={currentBar}
+            invertScan={invertScan}
+            onToggleInvert={() => setInvertScanOverride(!invertScan)}
+            fallback={
+              originalAssetPath?.toLowerCase().endsWith(".pdf") ? (
+                // 固定 208px：始终小于对照区最大高（min 窗约 212px），消除 iframe 嵌套双滚条
+                <iframe
+                  src={originalUrl}
+                  className={`h-52 w-full rounded border border-hair bg-paper-bright ${invertScan ? "scan-invert" : ""}`}
+                  title="原图"
+                />
+              ) : (
+                <img
+                  src={originalUrl}
+                  alt="原图"
+                  className={`mx-auto max-w-full ${invertScan ? "scan-invert" : ""}`}
+                />
+              )
+            }
+          />
         )}
       </div>
 

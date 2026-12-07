@@ -183,6 +183,28 @@ export interface ReviewProgressEvent {
   message: string;
 }
 
+/// 原图↔数字谱对照：一个小节在原图上的像素矩形
+export interface BarRect {
+  bar: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface BarPage {
+  /// read_score_asset 可读的页面图路径（数据目录内）
+  path: string;
+  width: number;
+  height: number;
+  bars: BarRect[];
+}
+
+export interface BarMap {
+  pages: BarPage[];
+  warnings: string[];
+}
+
 /// 歌单
 export interface Playlist {
   id: string;
@@ -242,6 +264,8 @@ export const api = {
     invoke<Score>("save_score_xml", { scoreId, content }),
   reviewOmr: (scoreId: string, scoreXml: string) =>
     invoke<ReviewOutcome>("review_omr", { scoreId, scoreXml }),
+  scoreBarMap: (scoreId: string, barCount: number, staves: number) =>
+    invoke<BarMap>("score_bar_map", { scoreId, barCount, staves }),
   pickBackupTarget: () => invoke<string | null>("pick_backup_target"),
   pickBackupSource: () => invoke<string | null>("pick_backup_source"),
   exportBackup: (target: string) => invoke<void>("export_backup", { target }),

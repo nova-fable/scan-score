@@ -11,7 +11,7 @@ export type FollowMode = "line" | "onDemand";
 export interface ViewerCallbacks {
   onScoreLoaded?: (score: model.Score, trackInfos: { track: model.Track; name: string }[]) => void;
   onPlayerState?: (playing: boolean) => void;
-  onPosition?: (currentTimeMs: number, endTimeMs: number) => void;
+  onPosition?: (currentTimeMs: number, endTimeMs: number, currentTick: number) => void;
   onFinished?: () => void;
   /// 修正模式:点击音符头(需要 core.includeNoteBounds)
   onNoteMouseDown?: (note: model.Note) => void;
@@ -140,7 +140,7 @@ export default function ScoreViewer({
       cbRef.current?.onPlayerState?.(args.state === synth.PlayerState.Playing);
     });
     api.playerPositionChanged.on((args) => {
-      cbRef.current?.onPosition?.(args.currentTime, args.endTime);
+      cbRef.current?.onPosition?.(args.currentTime, args.endTime, args.currentTick);
     });
     api.playerFinished.on(() => {
       cbRef.current?.onFinished?.();

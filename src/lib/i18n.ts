@@ -416,6 +416,53 @@ const EN: Record<string, string> = {
   "打开本说明": "Open this help",
   "快捷键在对应页面生效；输入框内输入时不响应。A-B 循环：播放到目标位置时依次按播放条上的 A、B。":
     "Shortcuts apply on their pages; typing in inputs bypasses them. A-B loop: press A then B on the player at the target positions.",
+
+  // ── AI 复核（OMR review）──
+  "AI 复核": "AI review",
+  "让 AI 对照原图复核识别结果": "Let AI review the OMR result against the original",
+  "让 AI 对照原始扫描图逐小节复核识别结果，产出差异建议，确认后逐条应用到谱面。需要先配置 VLM 接口（与 AI 六线谱识别共用设置）。":
+    "Let AI compare the original scan bar by bar and suggest corrections; apply them one by one after review. Requires the VLM endpoint (shared with AI tablature transcription).",
+  "准备复核…": "Preparing review…",
+  "复核中…": "Reviewing…",
+  "复核失败": "Review failed",
+  "复核完成：未发现差异": "Review complete: no differences found",
+  "未发现差异（覆盖 {b} 个小节，{c} 个图块）":
+    "No differences found ({b} bars covered, {c} image chunks)",
+  "共 {n} 处差异（覆盖 {b} 个小节，{c} 个图块）":
+    "{n} differences ({b} bars covered, {c} image chunks)",
+  " · 分析中…": " · analyzing…",
+  " · 点击可定位小节": " · click to locate bar",
+  "{n} 条提示": "{n} hints",
+  "应用": "Apply",
+  "全部应用": "Apply all",
+  "已应用": "Applied",
+  "已应用 {n} 处": "{n} applied",
+  "保存修改": "Save changes",
+  "复核修改已保存，谱面已刷新": "Review changes saved; score reloaded",
+  "放弃未保存的复核修改？": "Discard unsaved review changes?",
+  "已应用的复核修改尚未保存，关闭后将丢失。":
+    "Applied review changes are unsaved and will be lost on close.",
+  "请先保存或放弃 AI 复核的修改，再进入修正模式":
+    "Save or discard AI review changes before entering edit mode",
+  "请先退出修正模式再跑 AI 复核": "Exit edit mode before running AI review",
+  "重新复核": "Re-run review",
+  "开始复核": "Start review",
+  "无原图": "No original image",
+  "无法解析 MusicXML，不能复核": "Cannot parse MusicXML; review unavailable",
+  "音高": "Pitch",
+  "时值": "Duration",
+  "多余音符": "Extra note",
+  "谱表": "Staff",
+
+  // ── 原图对照同步面板 ──
+  "小节定位不可用": "Bar locating unavailable",
+  "分析谱面版面…": "Analyzing sheet layout…",
+  "原图第 {n} 页": "Original page {n}",
+  "反色": "Invert",
+  "反色显示扫描件（夜读时黑纸白墨）": "Invert the scan (white ink on dark paper for night reading)",
+  "用系统默认程序打开扫描件，可自由缩放、翻页、打印":
+    "Open the scan in the default viewer for free zooming, paging and printing",
+  "标签": "Tag",
 };
 
 interface LangState {

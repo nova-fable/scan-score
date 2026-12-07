@@ -127,6 +127,7 @@ pub fn run() {
             commands::save_alpha_tex,
             commands::save_score_xml,
             commands::review_omr,
+            commands::score_bar_map,
             commands::pick_backup_target,
             commands::pick_backup_source,
             commands::export_backup,

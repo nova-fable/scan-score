@@ -120,45 +120,100 @@ fn dark_bands(medians: &[u8]) -> Vec<(u32, u32)> {
     bands
 }
 
-fn cluster_systems(bands: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut systems: Vec<(u32, u32)> = Vec::new();
-    let mut cur: Option<(u32, u32)> = None;
-    let mut last_y1: i64 = -1;
-    let mut last_h = 2i64;
-    for &(y0, y1) in bands {
-        let gap = if last_y1 >= 0 { y0 as i64 - last_y1 } else { i64::MAX };
-        if cur.is_none() || gap > last_h * 5 / 2 {
-            if let Some(c) = cur {
-                systems.push(c);
-            }
-            cur = Some((y0, y1));
-        } else if let Some(c) = &mut cur {
-            c.1 = y1;
+/// 谱线行带 → 谱表行带。
+/// 不同尺度的图差异巨大：放大扫描件上五线是一整块灰带（行中位数都 < 阈值），
+/// 1600px 清晰渲染则每根线是独立 1-2px 带。统一做法：取线距 s（众数间距），
+/// 按半径 s 做纵向膨胀再重新取带——一个谱表（5 根线，跨 ~4s）并成一条带。
+/// 返回 (谱表带, 线距s)
+fn staff_bands(medians: &[u8]) -> (Vec<(u32, u32)>, u32) {
+    let bands = dark_bands(medians);
+    if bands.is_empty() {
+        return (Vec::new(), 1);
+    }
+    // 线距 s：相邻带的间距直方图里出现次数最多的值（谱线间距是图中最频繁的竖向间距）
+    let mut hist: Vec<(u32, u32)> = Vec::new(); // (gap, count)
+    for w in bands.windows(2) {
+        let gap = w[1].0.saturating_sub(w[0].1 + 1);
+        if gap == 0 || gap > 80 {
+            continue;
         }
-        last_y1 = y1 as i64;
-        last_h = (y1 as i64 - y0 as i64).max(2);
+        match hist.iter_mut().find(|(g, _)| *g == gap) {
+            Some(e) => e.1 += 1,
+            None => hist.push((gap, 1)),
+        }
     }
-    if let Some(c) = cur {
-        systems.push(c);
+    let s = hist
+        .iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(g, _)| *g)
+        .unwrap_or(8)
+        .max(2);
+    // 相邻带间距 <= 1.6s 归入同一谱表；谱表带范围取真实首末谱线（不外扩，
+    // 否则小节线按膨胀后的高度算占比会不达标）
+    let merge_gap = (s as f64 * 1.6) as u32;
+    let mut staves: Vec<(u32, u32)> = Vec::new();
+    let mut cur = bands[0];
+    for &(y0, y1) in &bands[1..] {
+        if y0.saturating_sub(cur.1 + 1) <= merge_gap {
+            cur.1 = y1;
+        } else {
+            staves.push(cur);
+            cur = (y0, y1);
+        }
     }
-    systems
+    staves.push(cur);
+    // 一个谱表约 4s 高（≥3 根线才认）：砍掉明显不是谱表的碎片（标题文字行等）
+    let min_h = s.saturating_mul(2);
+    staves.retain(|(t, b)| b - t + 1 >= min_h);
+    (staves, s)
 }
 
-/// 在 [top,bottom] 纵向带内找贯穿列（小节线/系统起始线），相邻列并线取中心
-fn barline_columns(img: &GrayImage, top: u32, bottom: u32) -> Vec<u32> {
+/// 谱表分组为系统：每系统 staves_per_system 个谱表（来自谱文 <staves>，通常 2）。
+/// 这样不依赖"谱表间距 vs 系统间距"的阈值——扫描件上两者常常只差 2-3 倍。
+fn group_systems(staves: &[(u32, u32)], staves_per_system: usize) -> Vec<(u32, u32, usize)> {
+    let s = staves_per_system.max(1);
+    staves
+        .chunks(s)
+        .map(|g| {
+            let top = g.first().map(|v| v.0).unwrap_or(0);
+            let bottom = g.last().map(|v| v.1).unwrap_or(0);
+            (top, bottom, g.len())
+        })
+        .collect()
+}
+
+/// 系统内小节线：该列必须在系统里超过半数的谱表上各有一条
+/// 贯穿 ≥90% 谱表高的【连续】暗竖线——符干最长 ~3.5 线距（谱表高 ~4.5-5 线距，
+/// 占比 ~0.75）够不到；累计计数会被符干+符头凑满，必须按连续段算。
+/// 谱号/调号只出现在单谱表上，被"半数谱表"挡掉。
+fn barline_columns(
+    img: &GrayImage,
+    staff_rows: &[(u32, u32)],
+) -> Vec<u32> {
     let (w, h) = (img.width(), img.height());
-    let top = top.min(h - 1);
-    let bottom = bottom.min(h - 1);
-    let span = (bottom - top + 1) as f64;
+    let need = staff_rows.len() / 2 + 1; // 严格过半（2 谱表要求 2，3 谱表要求 2）
     let mut hits: Vec<u32> = Vec::new();
     for x in 0..w {
-        let mut dark = 0u32;
-        for y in top..=bottom {
-            if img.get_pixel(x, y)[0] < DARK {
-                dark += 1;
+        let mut crossed = 0usize;
+        for &(t, b) in staff_rows {
+            let t = t.min(h - 1);
+            let b = b.min(h - 1);
+            let span = (b - t + 1) as f64;
+            let mut run = 0u32;
+            let mut longest = 0u32;
+            for y in t..=b {
+                if img.get_pixel(x, y)[0] < DARK {
+                    run += 1;
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            if longest as f64 >= span * 0.9 {
+                crossed += 1;
             }
         }
-        if dark as f64 >= span * 0.8 {
+        if crossed >= need {
             hits.push(x);
         }
     }
@@ -195,35 +250,50 @@ fn merge_close_barlines(cols: &[u32], img_w: u32) -> Vec<u32> {
     out
 }
 
-/// 分析一张谱图：谱线 → 系统 → 小节线。谱线不足返回 None。
-pub fn analyze_layout(img: &DynamicImage) -> Option<Vec<SheetSystem>> {
+/// 探针调试：暴露谱表带与线距
+#[doc(hidden)]
+pub fn debug_staff_bands(gray: &GrayImage) -> (Vec<(u32, u32)>, u32) {
+    staff_bands(&row_medians(gray))
+}
+
+/// 探针调试：暴露某系统（谱表行列表）的小节线列
+#[doc(hidden)]
+pub fn debug_barline_columns(gray: &GrayImage, staff_rows: &[(u32, u32)]) -> Vec<u32> {
+    barline_columns(gray, staff_rows)
+}
+
+/// 分析一张谱图：谱线 → 谱表 → 系统 → 小节线。谱线不足返回 None。
+/// `staves_per_system` 来自谱文 <staves>（归一化后单 part 谱通常 1 或 2）
+pub fn analyze_layout(img: &DynamicImage, staves_per_system: usize) -> Option<Vec<SheetSystem>> {
     let gray = img.to_luma8();
     let (w, h) = (gray.width(), gray.height());
     if w < 80 || h < 80 {
         return None;
     }
-    let bands = dark_bands(&row_medians(&gray));
-    if bands.len() < 5 {
+    let (staves, _s) = staff_bands(&row_medians(&gray));
+    if staves.is_empty() {
         return None;
     }
-    let systems = cluster_systems(&bands);
+    let systems = group_systems(&staves, staves_per_system);
     if systems.is_empty() {
         return None;
     }
     Some(
         systems
             .into_iter()
-            .map(|(top, bottom)| SheetSystem {
-                top,
-                bottom,
-                barlines: merge_close_barlines(
-                    &barline_columns(
-                        &gray,
-                        top.saturating_sub(2),
-                        (bottom + 2).min(h - 1),
-                    ),
-                    w,
-                ),
+            .map(|(top, bottom, staff_count)| {
+                // 该系统的谱表行带（barline 判定的依据）：top..bottom 内的 staves
+                let rows: Vec<(u32, u32)> = staves
+                    .iter()
+                    .copied()
+                    .filter(|(t, b)| *t >= top.saturating_sub(4) && *b <= bottom + 4)
+                    .collect();
+                let _ = staff_count;
+                SheetSystem {
+                    top,
+                    bottom,
+                    barlines: merge_close_barlines(&barline_columns(&gray, &rows), w),
+                }
             })
             .collect(),
     )
@@ -282,6 +352,20 @@ impl NoteAcc {
         let grace = if self.grace { "g" } else { "" };
         format!("{grace}{pitch} {dur}{dots}")
     }
+}
+
+/// 每系统的谱表数：谱文首小节 <attributes><staves>，缺省 1
+fn staves_per_system(xml: &str) -> usize {
+    let m = xml.find("<staves>");
+    let m_end = m.map(|i| i + "<staves>".len());
+    if let Some(start) = m_end {
+        if let Some(end) = xml[start..].find("</staves>") {
+            if let Ok(n) = xml[start..start + end].trim().parse::<usize>() {
+                return n.max(1);
+            }
+        }
+    }
+    1
 }
 
 /// 把 score.xml 摘成每小节一行记号流：`{s<staff>: tok, tok, ...}`（按 staff 分组、document 顺序）
@@ -434,6 +518,216 @@ pub fn summarize_measures(xml: &str) -> Vec<String> {
                 .join("; ")
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 原图 ↔ 数字谱对照的小节几何（P2）
+//
+// 与复核共用版面分析。小节号分配：版面估算的小节数与谱文实际小节数常对不上
+// （标题区/系统断开会被误计），所以把"真实小节号"按各谱组估算占比等比分配——
+// 首末两端锚定（第一组从 1 开始，最后一组收到 bar_count），误差摊薄到全曲，
+// 不会像顺序编号那样越往后漂得越远。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarRect {
+    /// 全曲绝对小节号（1 起）
+    pub bar: i64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarPage {
+    /// 供 read_score_asset 读取的图片路径（数据目录内）
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub bars: Vec<BarRect>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarMap {
+    pub pages: Vec<BarPage>,
+    pub warnings: Vec<String>,
+}
+
+/// 对照面板用的页面图：PDF 逐页渲染到 scores/<id>/renders/（持久化、数据目录内，
+/// read_score_asset 才能读）；图片源直接用识别时的输入图
+fn resolve_display_pages(data_dir: &Path, score: &Score) -> Result<Vec<PathBuf>, String> {
+    let orig = score
+        .original_path
+        .as_deref()
+        .ok_or_else(|| "该曲谱没有原始扫描件".to_string())?;
+    let orig_path = PathBuf::from(orig);
+    if !orig_path.exists() {
+        return Err(format!("原始扫描件不存在：{orig}"));
+    }
+    let is_pdf = orig_path
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+
+    if is_pdf {
+        let pages = crate::pdf::page_count(&orig_path).unwrap_or(1).max(1) as u32;
+        let out_dir = data_dir.join("scores").join(&score.id).join("renders");
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建页面渲染目录失败: {e}"))?;
+        let mut paths = Vec::new();
+        for i in 0..pages {
+            let out = out_dir.join(format!("page-{}.png", i + 1));
+            if !out.exists() {
+                crate::pdf::render_page(&orig_path, i, 1600, &out)?;
+            }
+            paths.push(out);
+        }
+        return Ok(paths);
+    }
+
+    for suffix in ["upscaled.png", "downscaled.png"] {
+        let candidate = orig_path.with_extension(suffix);
+        if candidate.exists() {
+            return Ok(vec![candidate]);
+        }
+    }
+    Ok(vec![orig_path])
+}
+
+/// 线性插值小节边界：barlines[u] 的连续版本（u 为小数下标，两端 clamp）
+fn lerp_barline(barlines: &[u32], u: f64) -> f64 {
+    if barlines.is_empty() {
+        return 0.0;
+    }
+    let i = u.floor().clamp(0.0, (barlines.len() - 1) as f64) as usize;
+    let frac = u - i as f64;
+    let a = barlines[i] as f64;
+    let b = barlines.get(i + 1).copied().unwrap_or(barlines[i]) as f64;
+    a + (b - a) * frac
+}
+
+/// 计算全曲每个小节在原图上的矩形（页内像素坐标）。
+/// `bar_count` 为谱面模型的真实小节数（前端给 masterBars.length；0 时用谱文摘要数）；
+/// `staves` 为每系统谱表数（前端给 tracks[0].staves.length；0 时读谱文 <staves>）
+pub fn bar_map(
+    data_dir: &Path,
+    score: &Score,
+    bar_count: usize,
+    staves: usize,
+) -> Result<BarMap, String> {
+    // bar_count / staves 至少一个缺省时才需要读谱文
+    let xml = if bar_count == 0 || staves == 0 {
+        let xml_path = score
+            .musicxml_path
+            .as_deref()
+            .filter(|p| p.to_lowercase().ends_with(".xml"))
+            .ok_or_else(|| "该曲谱没有 MusicXML，无法对齐小节".to_string())?;
+        Some(std::fs::read_to_string(xml_path).map_err(|e| format!("读取谱文失败: {e}"))?)
+    } else {
+        None
+    };
+
+    let actual = if bar_count > 0 {
+        bar_count
+    } else {
+        let n = summarize_measures(xml.as_deref().unwrap()).len();
+        if n == 0 {
+            return Err("谱文没有小节".into());
+        }
+        n
+    };
+    let sps = if staves > 0 {
+        staves
+    } else {
+        staves_per_system(xml.as_deref().unwrap())
+    };
+
+    let paths = resolve_display_pages(data_dir, score)?;
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 逐页分析，收集 (page_idx, image, systems)
+    struct PageLayout {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        systems: Vec<SheetSystem>,
+    }
+    let mut layouts: Vec<PageLayout> = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let img = image::open(path).map_err(|e| format!("打开页面图 {} 失败: {e}", path.display()))?;
+        let systems = analyze_layout(&img, sps).unwrap_or_default();
+        if systems.is_empty() {
+            warnings.push(format!("第 {} 页没分析出谱线系统", i + 1));
+        }
+        layouts.push(PageLayout {
+            path: path.clone(),
+            width: img.width(),
+            height: img.height(),
+            systems,
+        });
+    }
+    let total_systems: usize = layouts.iter().map(|p| p.systems.len()).sum();
+    if total_systems == 0 {
+        return Err("原图没有分析出任何谱线系统，无法对齐小节".into());
+    }
+
+    // 等比分配小节号到谱组：cum_est 为估算小节数的累计
+    let total_est: f64 = layouts
+        .iter()
+        .flat_map(|p| p.systems.iter())
+        .map(|s| (s.barlines.len().saturating_sub(1)).max(1) as f64)
+        .sum();
+    if (total_est as usize) != actual {
+        warnings.push(format!(
+            "版面估算小节数 {} 与谱文小节数 {actual} 不一致，对照定位按等比分配",
+            total_est as usize
+        ));
+    }
+
+    let mut pages_out: Vec<BarPage> = Vec::new();
+    let mut cum_est = 0f64;
+    for page in &layouts {
+        let mut bars: Vec<BarRect> = Vec::new();
+        for sys in &page.systems {
+            let est = (sys.barlines.len().saturating_sub(1)).max(1) as f64;
+            let bar_start = ((actual as f64) * cum_est / total_est).round() as i64;
+            cum_est += est;
+            let bar_end = ((actual as f64) * cum_est / total_est).round() as i64;
+            if bar_end <= bar_start {
+                continue; // 该谱组分摊不到小节（误检的系统），跳过
+            }
+            // 组内：小节 u 坐标 0..est 线性映射到 [bar_start, bar_end]
+            let share = (bar_end - bar_start) as f64;
+            let pad = (sys.bottom - sys.top) as f64 * 0.18;
+            for b in bar_start..bar_end {
+                let u0 = (b - bar_start) as f64 * est / share;
+                let u1 = (b + 1 - bar_start) as f64 * est / share;
+                let x0 = lerp_barline(&sys.barlines, u0);
+                let x1 = lerp_barline(&sys.barlines, u1);
+                bars.push(BarRect {
+                    bar: b + 1,
+                    x: x0,
+                    y: (sys.top as f64 - pad).max(0.0),
+                    w: (x1 - x0).max(4.0),
+                    h: (sys.bottom - sys.top) as f64 + pad * 2.0,
+                });
+            }
+        }
+        pages_out.push(BarPage {
+            path: page.path.to_string_lossy().into_owned(),
+            width: page.width,
+            height: page.height,
+            bars,
+        });
+    }
+
+    Ok(BarMap {
+        pages: pages_out,
+        warnings,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -622,13 +916,15 @@ pub fn review_score(
 
     let image_paths = resolve_review_images(_data_dir, score)?;
 
+    let sps = staves_per_system(score_xml);
+
     // 逐页：打开 → 版面分析
     let mut pages: Vec<(PathBuf, DynamicImage, Vec<SheetSystem>)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     for (i, path) in image_paths.iter().enumerate() {
         let img = image::open(path)
             .map_err(|e| format!("打开复核图 {} 失败: {e}", path.display()))?;
-        match analyze_layout(&img) {
+        match analyze_layout(&img, sps) {
             Some(systems) if !systems.is_empty() => pages.push((path.clone(), img, systems)),
             _ => {
                 warnings.push(format!(
