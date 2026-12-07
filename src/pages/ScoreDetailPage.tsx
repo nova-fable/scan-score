@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlphaTabApi, LayoutMode, midi, model } from "@coderline/alphatab";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, events, readAssetBytes, type MidiNoteEvent, type PracticeState, type ReviewDiff, type ReviewOutcome, type Score } from "../lib/tauri";
+import { api, events, readAssetBytes, type BarMark, type MidiNoteEvent, type PracticeState, type ReviewDiff, type ReviewOutcome, type Score } from "../lib/tauri";
 import { analyzeSheetLayout, type SheetSystem } from "../lib/sheet-layout";
 import { parseScoreDocument } from "../lib/musicxml";
 import {
@@ -554,7 +554,21 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
   };
 
+  const openMarkForBar = (bar: number) => {
+    const existing = marks.data?.find((m) => m.barIndex === bar);
+    setMarkEdit({
+      bar,
+      kind: existing?.kind ?? "hard",
+      text: existing?.text ?? "",
+      id: existing?.id,
+    });
+  };
+
   const onNoteMouseDown = (note: model.Note) => {
+    if (marksOpen) {
+      openMarkForBar(note.beat.voice.bar.index);
+      return;
+    }
     if (!noteEditOn || !noteEditCtx) return;
     const target = resolveNote(noteEditCtx, note);
     if (!target) {
@@ -564,6 +578,11 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     setNoteTarget(target);
   };
   const onBeatMouseDown = (beat: model.Beat) => {
+    // 批注模式：点小节 → 开标记编辑（与音符修正互斥，按钮上已挡）
+    if (marksOpen) {
+      openMarkForBar(beat.voice.bar.index);
+      return;
+    }
     if (!noteEditOn || !noteEditCtx) return;
     // 音符点击走 onNoteMouseDown;这里只接休止/空拍(休止转音符)
     if (beat.notes.length > 0) return;
@@ -687,6 +706,77 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const stopWaitMode = () => {
     setWaitOn(false);
     clearWaitGate();
+  };
+
+  // ---- 小节批注 / 难点标记 ----
+  // 批注面板开着时点谱面小节 → 编辑该小节的标记；谱面上有标记的小节贴金标。
+  const [marksOpen, setMarksOpen] = useState(false);
+  const [markEdit, setMarkEdit] = useState<{
+    bar: number;
+    kind: BarMark["kind"];
+    text: string;
+    id?: string;
+  } | null>(null);
+  const marks = useQuery({
+    queryKey: ["marks", scoreId],
+    queryFn: () => api.list_marks(scoreId),
+  });
+  /// 「只练标记段」→ PlayerBar 应用 A-B 循环（seq 递增触发）
+  const [abRequest, setAbRequest] = useState<{ startTick: number; endTick: number; seq: number } | null>(null);
+
+  const saveMark = async () => {
+    if (!markEdit) return;
+    try {
+      await api.set_mark(scoreId, markEdit.bar, markEdit.kind, markEdit.text);
+      queryClient.invalidateQueries({ queryKey: ["marks", scoreId] });
+      queryClient.invalidateQueries({ queryKey: ["marksAll"] });
+      setMarkEdit(null);
+    } catch (e) {
+      showToast({ message: String(e) }, 6000);
+    }
+  };
+  const removeMark = async (id: string) => {
+    try {
+      await api.delete_mark(id);
+      queryClient.invalidateQueries({ queryKey: ["marks", scoreId] });
+      queryClient.invalidateQueries({ queryKey: ["marksAll"] });
+      setMarkEdit(null);
+    } catch (e) {
+      showToast({ message: String(e) }, 6000);
+    }
+  };
+  /// 跳到某小节（tickCache 拿小节起始 tick）
+  const seekToBar = (barIdx: number) => {
+    const a = atApiRef.current;
+    const mb = scoreModelRef.current?.masterBars[barIdx];
+    if (!a?.player || !mb) return;
+    try {
+      const start = a.tickCache?.getMasterBar(mb)?.start;
+      if (start != null) a.player.tickPosition = start;
+    } catch {
+      // tickCache 未就绪不跳
+    }
+  };
+  /// 只练标记段落：A-B 循环 = 最早~最晚标记小节
+  const practiceMarkedBars = () => {
+    const bars = marks.data ?? [];
+    if (bars.length === 0) {
+      showToast({ message: t("还没有标记——先点谱面小节打标") }, 4000);
+      return;
+    }
+    const a = atApiRef.current;
+    const sc = scoreModelRef.current;
+    if (!a?.tickCache || !sc) return;
+    const lo = Math.min(...bars.map((m) => m.barIndex));
+    const hi = Math.max(...bars.map((m) => m.barIndex));
+    try {
+      const start = a.tickCache.getMasterBar(sc.masterBars[lo]).start;
+      const end = a.tickCache.getMasterBar(sc.masterBars[hi]).end;
+      setAbRequest({ startTick: start, endTick: end, seq: Date.now() });
+      showToast({ message: t("已循环标记段：第 {a}–{b} 小节", { a: String(lo + 1), b: String(hi + 1) }) }, 4000);
+    } catch {
+      showToast({ message: t("小节刻度未就绪") }, 4000);
+    }
   };
 
   const flushMidiCluster = () => {
@@ -1455,6 +1545,28 @@ ${body}
             </button>
           )}
           {isPlayable && (
+            <button
+              onClick={() => {
+                if (noteEditOn) {
+                  showToast({ message: t("请先退出修正模式再批注") }, 4000);
+                  return;
+                }
+                setMarksOpen((v) => !v);
+                setMarkEdit(null);
+              }}
+              aria-pressed={marksOpen}
+              title={t("小节批注：点谱面打标记（难点/备注/目标）")}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm ${
+                marksOpen
+                  ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                  : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+              }`}
+            >
+              {t("批注")}
+              {(marks.data?.length ?? 0) > 0 ? ` ${marks.data!.length}` : ""}
+            </button>
+          )}
+          {isPlayable && (
             <ExportMenu
               onMidi={() => exportMidi()}
               onSource={() => exportSource()}
@@ -1502,6 +1614,7 @@ ${body}
               key={`${assetPath}-${loadKey}`}
               data={asset.data}
               night={night}
+              markedBars={marks.data}
               loopActive={loopActive}
               follow={follow}
               followBeat={followOn ? followBeat : null}
@@ -1966,6 +2079,151 @@ ${body}
           </div>
         )}
 
+        {/* 小节批注面板：点谱面打标记（难点/备注/目标），支持只练标记段 */}
+        {marksOpen && (
+          <div className="pointer-events-none absolute inset-y-0 right-2 top-2 z-30 flex w-72 max-w-[42%]">
+            <div className="pointer-events-auto flex max-h-[calc(100%-16px)] w-full flex-col self-start overflow-hidden rounded-xl border border-hair bg-paper-bright/95 shadow-lg">
+              <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
+                <span className="text-xs font-semibold text-bind">{t("批注")}</span>
+                {(marks.data?.length ?? 0) > 0 && (
+                  <span className="text-[11px] text-bind/60">
+                    {t("{n} 条", { n: String(marks.data!.length) })}
+                  </span>
+                )}
+                <span className="flex-1" />
+                <button
+                  onClick={practiceMarkedBars}
+                  className="rounded-md border border-hair-strong px-2 py-0.5 text-[11px] text-bind/70 hover:bg-paper-dim"
+                >
+                  {t("只练标记段")}
+                </button>
+                <button
+                  onClick={() => {
+                    setMarksOpen(false);
+                    setMarkEdit(null);
+                  }}
+                  aria-label={t("关闭")}
+                  className="rounded-md px-1 py-0.5 text-bind/60 hover:bg-paper-dim"
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
+                {markEdit && (
+                  <div className="mb-2 rounded-lg border border-ink/25 bg-ink/5 p-2">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-semibold text-bind">
+                        {t("小节 {n}", { n: String(markEdit.bar + 1) })}
+                      </span>
+                      <select
+                        value={markEdit.kind}
+                        onChange={(e) =>
+                          setMarkEdit({ ...markEdit, kind: e.target.value as BarMark["kind"] })
+                        }
+                        aria-label={t("标记类型")}
+                        className="rounded-md border border-hair-strong bg-paper-bright px-1.5 py-0.5 text-xs text-bind outline-none focus:border-ink"
+                      >
+                        <option value="hard">{t("难点")}</option>
+                        <option value="note">{t("备注")}</option>
+                        <option value="target">{t("目标")}</option>
+                      </select>
+                    </div>
+                    <input
+                      value={markEdit.text}
+                      onChange={(e) => setMarkEdit({ ...markEdit, text: e.target.value })}
+                      placeholder={t("写点什么（如「左手难点」「这里换弦」）")}
+                      aria-label={t("批注内容")}
+                      className="mt-1.5 w-full rounded-md border border-hair-strong bg-paper-bright px-2 py-1 text-xs text-bind outline-none focus:border-ink"
+                      autoFocus
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void saveMark();
+                      }}
+                    />
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <button
+                        onClick={() => void saveMark()}
+                        className="rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-paper hover:bg-ink-bright"
+                      >
+                        {t("保存")}
+                      </button>
+                      {markEdit.id && (
+                        <button
+                          onClick={() => void removeMark(markEdit.id!)}
+                          className="rounded-md border border-hair-strong px-2.5 py-1 text-[11px] text-spot-fail/80 hover:bg-paper-dim"
+                        >
+                          {t("删除标记")}
+                        </button>
+                      )}
+                      <span className="flex-1" />
+                      <button
+                        onClick={() => setMarkEdit(null)}
+                        className="rounded-md px-2 py-1 text-[11px] text-bind/60 hover:bg-paper-dim"
+                      >
+                        {t("取消")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!markEdit && (
+                  <div className="mb-2 text-[11px] leading-4 text-bind/55">
+                    {t("点谱面任意小节打标记；标过的小节左上角有金标")}
+                  </div>
+                )}
+
+                {(marks.data?.length ?? 0) === 0 && !markEdit ? (
+                  <div className="py-2 text-xs text-bind/50">{t("还没有标记")}</div>
+                ) : (
+                  <ul className="space-y-1">
+                    {(marks.data ?? []).map((m) => (
+                      <li
+                        key={m.id}
+                        className="group flex items-baseline gap-1.5 rounded-lg border border-hair bg-paper-dim/40 px-2 py-1.5 text-[11px]"
+                      >
+                        <button
+                          onClick={() => seekToBar(m.barIndex)}
+                          title={t("跳到该小节")}
+                          className="shrink-0 font-semibold text-bind hover:text-ink hover:underline"
+                        >
+                          {t("小节 {n}", { n: String(m.barIndex + 1) })}
+                        </button>
+                        <span
+                          className={`shrink-0 rounded px-1 text-[10px] ${
+                            m.kind === "hard"
+                              ? "bg-gold/20 text-ink"
+                              : m.kind === "target"
+                                ? "bg-ink/10 text-ink"
+                                : "bg-paper-dim text-bind/60"
+                          }`}
+                        >
+                          {m.kind === "hard" ? t("难点") : m.kind === "target" ? t("目标") : t("备注")}
+                        </span>
+                        <span
+                          className="min-w-0 flex-1 cursor-pointer truncate text-bind/75"
+                          title={m.text}
+                          onClick={() =>
+                            setMarkEdit({ bar: m.barIndex, kind: m.kind, text: m.text, id: m.id })
+                          }
+                        >
+                          {m.text || "—"}
+                        </span>
+                        <button
+                          onClick={() => void removeMark(m.id)}
+                          aria-label={t("删除标记")}
+                          className="shrink-0 text-bind/40 opacity-0 transition group-hover:opacity-100 hover:text-spot-fail"
+                        >
+                          <IconClose size={11} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 原图对照层：播放位置同步高亮当前小节；版面分析失败时兜底为静态图/PDF */}
         {showOriginal && originalUrl && (
           <OriginalSyncPanel
@@ -2030,6 +2288,7 @@ ${body}
           waitProgress={waitProgress}
           onToggleWait={() => void toggleWait()}
           onWaitAction={onWaitAction}
+          abRequest={abRequest}
           onFollowScopeChange={changeFollowScope}
           onFollowStrictChange={changeFollowStrict}
           onMidiDeviceChange={(d) => void changeMidiDevice(d)}

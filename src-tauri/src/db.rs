@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::model::{
-    AbSegment, DailyPractice, Job, Playlist, PlaylistItem, PracticeState, PracticeStatRow, Score,
-    ScoreQuery, TempoRow, TempoStatRow,
+    AbSegment, BarMark, DailyPractice, Job, Playlist, PlaylistItem, PracticeState, PracticeStatRow,
+    Score, ScoreQuery, TempoRow, TempoStatRow,
 };
 
 /// 线程安全的数据库连接包装
@@ -159,6 +159,20 @@ impl Db {
                  ALTER TABLE practice_state ADD COLUMN ladder_step INTEGER NOT NULL DEFAULT 2;",
             )?;
         }
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS marks (
+                id         TEXT PRIMARY KEY,
+                score_id   TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
+                bar_index  INTEGER NOT NULL,
+                kind       TEXT NOT NULL,
+                text       TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(score_id, bar_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_marks_score ON marks(score_id);
+            "#,
+        )?;
         Ok(())
     }
 
@@ -670,6 +684,60 @@ impl Db {
         let conn = self.0.lock().unwrap();
         conn.execute("DELETE FROM ab_segments WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    // ---- 小节标记 ----
+
+    pub fn list_marks(&self, score_id: &str) -> Result<Vec<BarMark>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, score_id, bar_index, kind, text, created_at FROM marks
+             WHERE score_id = ?1 ORDER BY bar_index",
+        )?;
+        let rows = stmt.query_map(params![score_id], |row| {
+            Ok(BarMark {
+                id: row.get(0)?,
+                score_id: row.get(1)?,
+                bar_index: row.get(2)?,
+                kind: row.get(3)?,
+                text: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// upsert：同小节重复打标改 kind/text
+    pub fn upsert_mark(&self, mark: &BarMark) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO marks (id, score_id, bar_index, kind, text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(score_id, bar_index) DO UPDATE SET kind = excluded.kind, text = excluded.text",
+            params![
+                mark.id,
+                mark.score_id,
+                mark.bar_index,
+                mark.kind,
+                mark.text,
+                mark.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mark(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("DELETE FROM marks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 有标记的曲目 id（曲库「有标记」筛选用）
+    pub fn score_ids_with_marks(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT score_id FROM marks")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
     }
 
     // ---- 练习统计 ----

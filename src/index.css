@@ -308,6 +308,34 @@ button {
   background: rgba(213, 184, 92, 0.22);
   outline-color: rgba(213, 184, 92, 0.5);
 }
+/* 小节批注徽标：自绘 overlay（同 follow-cursor 定位机制），点击穿透；
+   难点 ▲ 烫金实底、目标 ◎ 墨绿描边、备注 ✎ 纸面描边 */
+.at-viewer .at-mark-badge {
+  position: absolute;
+  font-size: 9px;
+  line-height: 1;
+  padding: 2px 3px;
+  border-radius: 3px;
+  pointer-events: none;
+  z-index: 5;
+  color: #b08d2a;
+  background: rgba(199, 169, 78, 0.28);
+  border: 1px solid rgba(176, 141, 42, 0.5);
+}
+.at-viewer .at-mark-target {
+  color: var(--color-ink);
+  background: rgba(30, 70, 54, 0.1);
+  border-color: rgba(30, 70, 54, 0.4);
+}
+.at-viewer .at-mark-note {
+  color: #6b6455;
+  background: rgba(243, 238, 222, 0.85);
+  border-color: rgba(185, 173, 138, 0.7);
+}
+.night .at-viewer .at-mark-note {
+  color: #d8d0b8;
+  background: rgba(40, 44, 38, 0.85);
+}
 .at-viewer svg {
   display: block;
   margin: 0 auto;

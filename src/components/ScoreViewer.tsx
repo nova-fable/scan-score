@@ -31,6 +31,8 @@ interface Props {
   followBeat?: model.Beat | null;
   /// 跟随模式下点击谱面重新对齐
   followReanchor?: (beat: model.Beat) => void;
+  /// 小节批注徽标：小节左上角贴小金标（kind: hard 难点/note 备注/target 目标）
+  markedBars?: { barIndex: number; kind: "hard" | "note" | "target"; text: string }[];
   onReady?: (api: AlphaTabApi) => void;
   callbacks?: ViewerCallbacks;
 }
@@ -74,6 +76,7 @@ export default function ScoreViewer({
   follow = "line",
   followBeat = null,
   followReanchor,
+  markedBars = [],
   onReady,
   callbacks,
 }: Props) {
@@ -93,6 +96,10 @@ export default function ScoreViewer({
     width: number;
     height: number;
   } | null>(null);
+  /// 批注徽标的容器坐标
+  const [markBadges, setMarkBadges] = useState<
+    { left: number; top: number; kind: "hard" | "note" | "target"; text: string }[]
+  >([]);
 
   // 初始化 api（一次）
   useEffect(() => {
@@ -224,6 +231,29 @@ export default function ScoreViewer({
     return unlisten;
   }, [followBeat]);
 
+  // 批注徽标定位：findMasterBarByIndex 拿渲染后小节框；重绘/标记变化后重算
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api) return;
+    const update = () => {
+      if (markedBars.length === 0 || !api.boundsLookup) {
+        setMarkBadges([]);
+        return;
+      }
+      const out: { left: number; top: number; kind: "hard" | "note" | "target"; text: string }[] = [];
+      for (const m of markedBars) {
+        const b = api.boundsLookup.findMasterBarByIndex(m.barIndex);
+        if (!b) continue;
+        const vb = b.visualBounds;
+        out.push({ left: vb.x + 2, top: vb.y - 14, kind: m.kind, text: m.text });
+      }
+      setMarkBadges(out);
+    };
+    update();
+    const unlisten = api.postRenderFinished.on(update);
+    return unlisten;
+  }, [markedBars]);
+
   // 跟随模式点击重锚定：点谱面任意音符 → 从那里继续对齐
   useEffect(() => {
     if (!followReanchor) return;
@@ -273,6 +303,16 @@ export default function ScoreViewer({
             }}
           />
         )}
+        {markBadges.map((b, i) => (
+          <div
+            key={i}
+            className={`at-mark-badge at-mark-${b.kind}`}
+            style={{ left: b.left, top: Math.max(0, b.top) }}
+            title={b.text}
+          >
+            {b.kind === "hard" ? "▲" : b.kind === "target" ? "◎" : "✎"}
+          </div>
+        ))}
       </div>
     </div>
   );

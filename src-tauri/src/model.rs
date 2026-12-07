@@ -166,6 +166,20 @@ pub struct AbSegment {
     pub target_bpm: Option<i64>,
 }
 
+/// 小节标记：难点 / 备注 / 目标（每小节一条，kind 互斥切换）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarMark {
+    pub id: String,
+    pub score_id: String,
+    /// 0-based 小节号
+    pub bar_index: i64,
+    /// "hard" 难点 | "note" 备注 | "target" 目标
+    pub kind: String,
+    pub text: String,
+    pub created_at: String,
+}
+
 /// 练习统计:每曲合计
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

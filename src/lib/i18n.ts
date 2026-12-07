@@ -512,6 +512,28 @@ const EN: Record<string, string> = {
   "继续等": "Keep waiting",
   "降速 10% 继续": "10% slower, continue",
   "跳过，继续播放": "Skip, keep playing",
+  "批注": "Marks",
+  "小节批注：点谱面打标记（难点/备注/目标）":
+    "Bar marks: click the score to tag bars (hard / note / target)",
+  "请先退出修正模式再批注": "Exit note-edit mode before marking",
+  "{n} 条": "{n} items",
+  "只练标记段": "Loop marked bars",
+  "标记类型": "Mark type",
+  "难点": "Hard",
+  "备注": "Note",
+  "写点什么（如「左手难点」「这里换弦」）":
+    "Write something (e.g. “LH is tricky”, “shift strings here”)",
+  "批注内容": "Mark text",
+  "删除标记": "Delete mark",
+  "点谱面任意小节打标记；标过的小节左上角有金标":
+    "Click any bar on the score to mark it; marked bars get a gold badge at top-left",
+  "还没有标记": "No marks yet",
+  "还没有标记——先点谱面小节打标": "No marks yet — click a bar on the score first",
+  "跳到该小节": "Jump to this bar",
+  "已循环标记段：第 {a}–{b} 小节": "Looping marked range: bars {a}–{b}",
+  "小节刻度未就绪": "Bar ticks not ready yet",
+  "只看有小节批注的曲子": "Only show scores with bar marks",
+  "有标记": "Marked",
 };
 
 interface LangState {

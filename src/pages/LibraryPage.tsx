@@ -245,6 +245,7 @@ export default function LibraryPage() {
   const [status, setStatus] = useState("");
   const [tag, setTag] = useState("");
   const [sort, setSort] = useState<"default" | "title">("default");
+  const [markedOnly, setMarkedOnly] = useState(false);
   const queryClient = useQueryClient();
   const searchRef = useRef<HTMLInputElement>(null);
   const lastCheckedRef = useRef<string | null>(null);
@@ -305,6 +306,12 @@ export default function LibraryPage() {
     [scoresList],
   );
   const hasProcessing = scoresList.some((s) => s.status === "processing");
+  // 「有标记」筛选：有批注小节的曲目 id 集合
+  const markedIds = useQuery({
+    queryKey: ["marksAll"],
+    queryFn: () => api.scores_with_marks(),
+    enabled: markedOnly,
+  });
   const allJobs = useQuery({
     queryKey: ["jobs", "queue"],
     queryFn: () => api.listJobs(),
@@ -537,17 +544,21 @@ export default function LibraryPage() {
   };
 
   // 软删除中的曲谱立即从列表隐藏；排序为纯客户端行为
-  const visibleScores = useMemo(
-    () => scoresList.filter((s) => !pendingDeleteIds.includes(s.id)),
-    [scoresList, pendingDeleteIds],
-  );
+  const visibleScores = useMemo(() => {
+    let list = scoresList.filter((s) => !pendingDeleteIds.includes(s.id));
+    if (markedOnly) {
+      const ids = new Set(markedIds.data ?? []);
+      list = list.filter((s) => ids.has(s.id));
+    }
+    return list;
+  }, [scoresList, pendingDeleteIds, markedOnly, markedIds.data]);
   const sortedScores = useMemo(() => {
     if (sort === "title") {
       return [...visibleScores].sort((a, b) => a.title.localeCompare(b.title, "zh-Hans-CN"));
     }
     return visibleScores;
   }, [visibleScores, sort]);
-  const hasFilter = !!(search || instrument || status || tag);
+  const hasFilter = !!(search || instrument || status || tag || markedOnly);
   const isBatchMode = selected.size > 0;
   // 首次空库时，空态里的「导入乐谱」是唯一主按钮，头部入口让位隐藏
   const isEmptyLibrary = !scores.isLoading && scoresList.length === 0 && !hasFilter;
@@ -627,6 +638,18 @@ export default function LibraryPage() {
             <option value="default">{t("排序：添加顺序")}</option>
             <option value="title">{t("排序：标题")}</option>
           </select>
+          <button
+            onClick={() => setMarkedOnly((v) => !v)}
+            aria-pressed={markedOnly}
+            title={t("只看有小节批注的曲子")}
+            className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm ${
+              markedOnly
+                ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+            }`}
+          >
+            {t("有标记")}
+          </button>
         </div>
         <div className="flex-1" />
         {queuedCount > 0 && (
@@ -784,6 +807,7 @@ export default function LibraryPage() {
                   setInstrument("");
                   setStatus("");
                   setTag("");
+                  setMarkedOnly(false);
                 }}
                 className="mt-3 rounded-lg border border-hair-strong px-3 py-1.5 text-sm text-bind/80 hover:bg-paper-dim"
               >

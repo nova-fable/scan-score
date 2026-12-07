@@ -9,8 +9,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::db::now;
 use crate::import::{concat_images, natural_cmp};
 use crate::model::{
-    AbSegment, DailyPractice, Job, OmrProgressEvent, Playlist, PlaylistItem, PracticeState,
-    PracticeStatRow, Score, ScoreQuery, Setting, TempoRow, TempoStatRow,
+    AbSegment, BarMark, DailyPractice, Job, OmrProgressEvent, Playlist, PlaylistItem,
+    PracticeState, PracticeStatRow, Score, ScoreQuery, Setting, TempoRow, TempoStatRow,
 };
 use crate::omr::{self, AppState};
 use crate::{mxl, pdf};
@@ -494,6 +494,51 @@ pub fn save_ab_segment(
 #[tauri::command]
 pub fn delete_ab_segment(id: String, state: Ctx) -> Result<(), String> {
     state.db.delete_ab_segment(&id).map_err(err)
+}
+
+// ---- 小节标记 ----
+
+const MARK_KINDS: [&str; 3] = ["hard", "note", "target"];
+
+#[tauri::command]
+pub fn list_marks(score_id: String, state: Ctx) -> Result<Vec<BarMark>, String> {
+    state.db.list_marks(&score_id).map_err(err)
+}
+
+#[tauri::command]
+pub fn set_mark(
+    score_id: String,
+    bar_index: i64,
+    kind: String,
+    text: String,
+    state: Ctx,
+) -> Result<BarMark, String> {
+    if !MARK_KINDS.contains(&kind.as_str()) {
+        return Err(format!("未知标记类型 {kind}（应为 hard/note/target）"));
+    }
+    if bar_index < 0 {
+        return Err("小节号不能为负".to_string());
+    }
+    let mark = BarMark {
+        id: uuid::Uuid::new_v4().to_string(),
+        score_id,
+        bar_index,
+        kind,
+        text: text.trim().to_string(),
+        created_at: now(),
+    };
+    state.db.upsert_mark(&mark).map_err(err)?;
+    Ok(mark)
+}
+
+#[tauri::command]
+pub fn delete_mark(id: String, state: Ctx) -> Result<(), String> {
+    state.db.delete_mark(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn scores_with_marks(state: Ctx) -> Result<Vec<String>, String> {
+    state.db.score_ids_with_marks().map_err(err)
 }
 
 // ---- 练习统计 ----
@@ -1382,6 +1427,57 @@ mod tests {
 
         let all = db.list_scores(&ScoreQuery::default()).unwrap();
         assert_eq!(all.len(), 2); // 覆盖不产生新行
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 小节标记：存/改/删/按曲筛选 + 重开库仍在（FK 需要真实 score 行）
+    #[test]
+    fn marks_roundtrip_and_persist() {
+        let dir = std::env::temp_dir().join(format!("scanscore-marks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        let src = dir.join("a.png");
+        std::fs::write(&src, b"PNGDATA").unwrap();
+
+        let sid;
+        {
+            let db = Db::open(&db_path).unwrap();
+            let r = import_files_impl(&db, &dir, vec![src.to_string_lossy().into_owned()], "skip").unwrap();
+            sid = r.imported[0].id.clone();
+
+            let m1 = crate::model::BarMark {
+                id: "m1".into(),
+                score_id: sid.clone(),
+                bar_index: 3,
+                kind: "hard".into(),
+                text: "左手难点".into(),
+                created_at: now(),
+            };
+            db.upsert_mark(&m1).unwrap();
+            // 同小节再打 → 覆盖 kind/text 不新增
+            let m1b = crate::model::BarMark { kind: "note".into(), text: "其实还行".into(), ..m1.clone() };
+            db.upsert_mark(&m1b).unwrap();
+            db.upsert_mark(&crate::model::BarMark {
+                id: "m2".into(), score_id: sid.clone(), bar_index: 8,
+                kind: "target".into(), text: String::new(), created_at: now(),
+            }).unwrap();
+
+            let list = db.list_marks(&sid).unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].bar_index, 3);
+            assert_eq!(list[0].kind, "note"); // upsert 覆盖了 hard
+            assert_eq!(list[0].text, "其实还行");
+            assert_eq!(db.score_ids_with_marks().unwrap(), vec![sid.clone()]);
+
+            db.delete_mark("m2").unwrap();
+            assert_eq!(db.list_marks(&sid).unwrap().len(), 1);
+        }
+
+        // 重开库（应用重启等价）：标记还在
+        let db2 = Db::open(&db_path).unwrap();
+        let list = db2.list_marks(&sid).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text, "其实还行");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

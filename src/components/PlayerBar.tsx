@@ -63,6 +63,8 @@ interface Props {
   waitProgress?: { got: number; need: number } | null;
   onToggleWait?: () => void;
   onWaitAction?: (a: "wait" | "resume") => void;
+  /// 外部请求设置 A-B 循环（如「只练标记段」）；seq 变化即应用一次
+  abRequest?: { startTick: number; endTick: number; seq: number } | null;
   /// 练习状态变化上报（父级防抖落库）
   onPractice?: (p: {
     speed?: number;
@@ -124,6 +126,7 @@ export default function PlayerBar({
   waitProgress = null,
   onToggleWait,
   onWaitAction,
+  abRequest = null,
   onFollowScopeChange,
   onFollowStrictChange,
   onMidiDeviceChange,
@@ -382,6 +385,21 @@ export default function PlayerBar({
       api.player.isLooping = initialLoop ?? false;
     }
   }, [api, initialAB, initialLoop]);
+
+  // 外部请求的 A-B 循环（seq 递增即应用一次）
+  useEffect(() => {
+    if (!abRequest || !api?.player) return;
+    const lo = Math.min(abRequest.startTick, abRequest.endTick);
+    const hi = Math.max(abRequest.startTick, abRequest.endTick);
+    setLoopA(lo);
+    setLoopB(hi);
+    api.player.playbackRange = { startTick: lo, endTick: hi };
+    api.player.isLooping = true;
+    setLoop(true);
+    setActiveSegId(null);
+    onPractice?.({ ab: { startTick: lo, endTick: hi }, loopEnabled: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [abRequest?.seq]);
 
   // 恢复节拍器/预备拍（api 就绪后一次性应用；后续变化由各控件直接写 player 并上报落库）
   const metroAppliedRef = useRef(false);

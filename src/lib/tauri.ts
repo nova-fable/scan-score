@@ -106,6 +106,18 @@ export interface AbSegment {
   targetBpm: number | null;
 }
 
+/// 小节标记（难点/备注/目标；每小节一条）
+export interface BarMark {
+  id: string;
+  scoreId: string;
+  /// 0-based 小节号
+  barIndex: number;
+  /// "hard" 难点 | "note" 备注 | "target" 目标
+  kind: "hard" | "note" | "target";
+  text: string;
+  createdAt: string;
+}
+
 /// 练习统计:每曲合计
 export interface PracticeStatRow {
   scoreId: string;
@@ -328,6 +340,11 @@ export const api = {
   save_ab_segment: (scoreId: string, name: string, startTick: number, endTick: number) =>
     invoke<AbSegment>("save_ab_segment", { scoreId, name, startTick, endTick }),
   delete_ab_segment: (id: string) => invoke<void>("delete_ab_segment", { id }),
+  list_marks: (scoreId: string) => invoke<BarMark[]>("list_marks", { scoreId }),
+  set_mark: (scoreId: string, barIndex: number, kind: BarMark["kind"], text: string) =>
+    invoke<BarMark>("set_mark", { scoreId, barIndex, kind, text }),
+  delete_mark: (id: string) => invoke<void>("delete_mark", { id }),
+  scores_with_marks: () => invoke<string[]>("scores_with_marks"),
   add_practice_time: (scoreId: string, seconds: number, bpm?: number, segmentId?: string) =>
     invoke<void>("add_practice_time", {
       scoreId,
