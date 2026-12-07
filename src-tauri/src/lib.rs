@@ -93,6 +93,7 @@ pub fn run() {
             commands::stop_midi_listener,
             commands::list_folder_scores,
             commands::import_files,
+            commands::batch_update_scores,
             commands::import_clipboard_image,
             commands::set_score_tags,
             commands::export_print_html,

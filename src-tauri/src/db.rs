@@ -94,6 +94,13 @@ impl Db {
         if !Self::column_exists(conn, "scores", "has_edits")? {
             conn.execute_batch("ALTER TABLE scores ADD COLUMN has_edits INTEGER NOT NULL DEFAULT 0;")?;
         }
+        // 增量迁移：导入源文件内容哈希（去重）
+        if !Self::column_exists(conn, "scores", "content_hash")? {
+            conn.execute_batch(
+                "ALTER TABLE scores ADD COLUMN content_hash TEXT;
+                 CREATE INDEX IF NOT EXISTS idx_scores_hash ON scores(content_hash);",
+            )?;
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS ab_segments (
@@ -188,6 +195,7 @@ fn row_to_score(row: &Row) -> rusqlite::Result<Score> {
         tags,
         reference_url: row.get("reference_url")?,
         has_edits: row.get::<_, Option<i64>>("has_edits").ok().flatten().unwrap_or(0) != 0,
+        content_hash: row.get("content_hash").ok().flatten(),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -219,8 +227,8 @@ impl Db {
         conn.execute(
             "INSERT INTO scores (id, title, composer, instrument, source_type, status,
                  original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                 reference_url, has_edits, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 reference_url, has_edits, content_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 score.id,
                 score.title,
@@ -237,6 +245,7 @@ impl Db {
                 score.error_message,
                 score.reference_url,
                 score.has_edits as i64,
+                score.content_hash,
                 score.created_at,
                 score.updated_at,
             ],
@@ -249,7 +258,7 @@ impl Db {
         let mut sql = String::from(
             "SELECT id, title, composer, instrument, source_type, status,
                     original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                    reference_url, has_edits, created_at, updated_at
+                    reference_url, has_edits, content_hash, created_at, updated_at
              FROM scores WHERE 1=1",
         );
         let mut binds: Vec<String> = Vec::new();
@@ -283,12 +292,134 @@ impl Db {
         conn.query_row(
             "SELECT id, title, composer, instrument, source_type, status,
                     original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                    reference_url, has_edits, created_at, updated_at
+                    reference_url, has_edits, content_hash, created_at, updated_at
              FROM scores WHERE id = ?1",
             params![id],
             row_to_score,
         )
         .optional()
+    }
+
+    /// 按内容哈希查条目（导入去重）
+    pub fn find_score_by_hash(&self, hash: &str) -> Result<Option<Score>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.query_row(
+            "SELECT id, title, composer, instrument, source_type, status,
+                    original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
+                    reference_url, has_edits, content_hash, created_at, updated_at
+             FROM scores WHERE content_hash = ?1 LIMIT 1",
+            params![hash],
+            row_to_score,
+        )
+        .optional()
+    }
+
+    /// 老库回填：content_hash 为 NULL 的条目（id + 原图路径）
+    pub fn scores_missing_hash(&self) -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path FROM scores WHERE content_hash IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_content_hash(&self, id: &str, hash: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE scores SET content_hash = ?2 WHERE id = ?1",
+            params![id, hash],
+        )?;
+        Ok(())
+    }
+
+    /// 覆盖导入：保留条目 id/元数据/练习数据，替换原文件并回到待识别状态
+    pub fn replace_score_original(
+        &self,
+        id: &str,
+        original_path: &str,
+        source_type: &str,
+        status: &str,
+        musicxml_path: Option<&str>,
+        cover_path: Option<&str>,
+        page_count: i64,
+        content_hash: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE scores SET original_path = ?2, source_type = ?3, status = ?4,
+                    musicxml_path = ?5, cover_path = ?6, page_count = ?7,
+                    content_hash = ?8, pages_json = NULL, error_message = NULL,
+                    has_edits = 0, updated_at = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                original_path,
+                source_type,
+                status,
+                musicxml_path,
+                cover_path,
+                page_count,
+                content_hash,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 批量整理：标题/乐器/加标签/移除标签，None/空集 = 不动该字段
+    pub fn batch_update_scores(
+        &self,
+        ids: &[String],
+        title: Option<&str>,
+        instrument: Option<&str>,
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<(), rusqlite::Error> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now();
+        for id in ids {
+            if let Some(t) = title.filter(|t| !t.is_empty()) {
+                tx.execute(
+                    "UPDATE scores SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, t, now],
+                )?;
+            }
+            if let Some(i) = instrument.filter(|i| !i.is_empty()) {
+                tx.execute(
+                    "UPDATE scores SET instrument = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, i, now],
+                )?;
+            }
+            if !add_tags.is_empty() || !remove_tags.is_empty() {
+                let cur: Option<String> = tx
+                    .query_row(
+                        "SELECT tags_json FROM scores WHERE id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let mut tags: Vec<String> = cur
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                tags.retain(|tg| !remove_tags.contains(tg));
+                for t in add_tags {
+                    if !tags.contains(t) {
+                        tags.push(t.clone());
+                    }
+                }
+                let json = serde_json::to_string(&tags).unwrap_or_default();
+                tx.execute(
+                    "UPDATE scores SET tags_json = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, json, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_score_meta(
@@ -825,6 +956,7 @@ mod tests {
             tags: Vec::new(),
             reference_url: None,
             has_edits: false,
+            content_hash: None,
             original_path: None,
             musicxml_path: None,
             cover_path: None,
@@ -899,6 +1031,57 @@ mod tests {
 
         db.set_setting("engine_path", "/tmp/x").unwrap();
         assert_eq!(db.get_setting("engine_path").unwrap().unwrap(), "/tmp/x");
+    }
+
+    #[test]
+    fn test_content_hash_dedup_and_batch_update() {
+        let db = test_db("dedup");
+        let mut s = score("s1", "A", "ready");
+        s.content_hash = Some("h1".into());
+        s.tags = vec!["旧".into()];
+        db.insert_score(&s).unwrap();
+        db.insert_score(&score("s2", "B", "imported")).unwrap();
+
+        // 哈希查找命中 / 未命中
+        assert_eq!(
+            db.find_score_by_hash("h1").unwrap().unwrap().id,
+            "s1"
+        );
+        assert!(db.find_score_by_hash("nope").unwrap().is_none());
+
+        // 回填：s2 的 hash 为空
+        assert_eq!(db.scores_missing_hash().unwrap().len(), 1);
+        db.set_content_hash("s2", "h2").unwrap();
+        assert!(db.scores_missing_hash().unwrap().is_empty());
+
+        // 覆盖替换：保 id 复位识别状态
+        db.replace_score_original("s1", "/tmp/n.pdf", "pdf", "imported", None, None, 3, "h3")
+            .unwrap();
+        let got = db.get_score("s1").unwrap().unwrap();
+        assert_eq!(got.status, "imported");
+        assert_eq!(got.content_hash.as_deref(), Some("h3"));
+        assert_eq!(got.title, "A"); // 元数据保留
+
+        // 批量更新：乐器 + 加标签 + 移除标签
+        db.batch_update_scores(
+            &["s1".into(), "s2".into()],
+            None,
+            Some("guitar"),
+            &["练习".into(), "难点".into()],
+            &["旧".into()],
+        )
+        .unwrap();
+        let g1 = db.get_score("s1").unwrap().unwrap();
+        let g2 = db.get_score("s2").unwrap().unwrap();
+        assert_eq!(g1.instrument, "guitar");
+        assert!(g1.tags.contains(&"练习".to_string()));
+        assert!(!g1.tags.contains(&"旧".to_string()));
+        assert_eq!(g2.instrument, "guitar");
+
+        // 统一标题
+        db.batch_update_scores(&["s1".into()], Some("合集"), None, &[], &[])
+            .unwrap();
+        assert_eq!(db.get_score("s1").unwrap().unwrap().title, "合集");
     }
 
     #[test]

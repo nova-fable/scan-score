@@ -463,6 +463,28 @@ const EN: Record<string, string> = {
   "用系统默认程序打开扫描件，可自由缩放、翻页、打印":
     "Open the scan in the default viewer for free zooming, paging and printing",
   "标签": "Tag",
+
+  // ── 导入去重 / 批量整理 ──
+  "发现 {n} 个重复文件": "{n} duplicate files found",
+  "内容与曲库已有条目相同（按文件内容比对）。覆盖会替换该条目的原文件并回到待识别，练习记录保留。":
+    "Identical content to existing entries (matched by file content). Overwrite replaces the entry's file and resets it to pending recognition; practice records are kept.",
+  "同": "same as",
+  "跳过": "Skip",
+  "保留两份": "Keep both",
+  "覆盖": "Overwrite",
+  "确定": "OK",
+  "仍要导入": "Import anyway",
+  "与已有条目「{t}」内容相同，未导入": "Identical to existing \"{t}\"; not imported",
+  "批量编辑": "Batch edit",
+  "批量编辑 {n} 个曲谱": "Batch edit {n} scores",
+  "统一标题（留空不改）": "Set title for all (blank = unchanged)",
+  "乐器": "Instrument",
+  "（不修改）": "(unchanged)",
+  "加标签（多个用逗号分隔）": "Add tags (comma-separated)",
+  "例如：练习曲, 难点": "e.g. etude, hard",
+  "移除标签（多个用逗号分隔）": "Remove tags (comma-separated)",
+  "已批量更新所选曲谱": "Selected scores updated",
+  "批量更新失败：{e}": "Batch update failed: {e}",
 };
 
 interface LangState {

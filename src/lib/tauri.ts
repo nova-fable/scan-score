@@ -219,13 +219,43 @@ export interface PlaylistItem {
   score: Score;
 }
 
+/// 导入结果；duplicates = 内容哈希命中已有条目、待用户决定的文件
+export interface ImportResult {
+  imported: Score[];
+  skipped: string[];
+  duplicates: { path: string; existing: Score }[];
+}
+
 export const api = {
   pickImportFiles: () => invoke<string[]>("pick_import_files"),
   pickImportFolder: () => invoke<string | null>("pick_import_folder"),
   listFolderScores: (folder: string) => invoke<string[]>("list_folder_scores", { folder }),
-  importFiles: (paths: string[]) =>
-    invoke<{ imported: Score[]; skipped: string[] }>("import_files", { paths }),
-  importMerged: (paths: string[]) => invoke<Score>("import_merged", { paths }),
+  /// dupAction: "skip" 默认(命中去重的文件放进 duplicates 不导) | "keep" 保留两份 | "overwrite" 覆盖已有条目
+  importFiles: (paths: string[], dupAction?: "skip" | "keep" | "overwrite") =>
+    invoke<ImportResult>("import_files", { paths, dupAction: dupAction ?? null }),
+  /// 合并导入；命中去重时 score 为 null、duplicateOf 给已有条目，dupAction "keep" 强导
+  importMerged: (paths: string[], dupAction?: "skip" | "keep") =>
+    invoke<{ score: Score | null; duplicateOf: Score | null }>("import_merged", {
+      paths,
+      dupAction: dupAction ?? null,
+    }),
+  /// 批量整理：标题/乐器留空不动，标签做并/减集
+  batchUpdateScores: (
+    ids: string[],
+    fields: {
+      title?: string;
+      instrument?: string;
+      addTags?: string[];
+      removeTags?: string[];
+    },
+  ) =>
+    invoke<void>("batch_update_scores", {
+      ids,
+      title: fields.title ?? null,
+      instrument: fields.instrument ?? null,
+      addTags: fields.addTags ?? null,
+      removeTags: fields.removeTags ?? null,
+    }),
   importClipboardImage: () => invoke<Score | null>("import_clipboard_image"),
   listScores: (query?: ScoreQuery) =>
     invoke<Score[]>("list_scores", { query: query ?? null }),

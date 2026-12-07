@@ -28,6 +28,9 @@ pub struct Score {
     /// 音符纠错编辑已保存过(重新识别会覆盖手改,弹确认时要提示)
     #[serde(default)]
     pub has_edits: bool,
+    /// 导入源文件内容 sha256（去重用；老库条目为 None）
+    #[serde(default)]
+    pub content_hash: Option<String>,
     pub page_count: i64,
     pub error_message: Option<String>,
     pub created_at: String,
