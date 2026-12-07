@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlphaTabApi, model } from "@coderline/alphatab";
 import { api as tauriApi, type AbSegment } from "../lib/tauri";
 import type { FollowScope, FollowStatus } from "../lib/score-follow";
+import { enableAccompaniment, disableAccompaniment, DEFAULT_ACCOMP } from "../lib/accompaniment";
 import {
+  IconBand,
   IconClose,
   IconList,
   IconLoop,
@@ -141,6 +143,10 @@ export default function PlayerBar({
   const [loopA, setLoopA] = useState<number | null>(initialAB?.startTick ?? null);
   const [loopB, setLoopB] = useState<number | null>(initialAB?.endTick ?? null);
   const [metronome, setMetronome] = useState(initialMetronome ?? false);
+  /// 伴奏（鼓+贝斯+和弦垫）：注入 merged MIDI 实现，tick 轴不变（循环/变速/等弹照旧）
+  const [accomp, setAccomp] = useState(false);
+  const [accompVol, setAccompVol] = useState(55);
+  const [accompChs, setAccompChs] = useState<number[]>([]);
   // 滑杆 0-100 映射 alphaTab 官方量程 0.0-3.0(channelSetMixVolume 无上限钳制)
   const METRO_MAX = 3;
   const [metroVol, setMetroVol] = useState(() => {
@@ -446,6 +452,10 @@ export default function PlayerBar({
   // effect 同样必须在 `if (!api) return null` 之前,hook 顺序才稳定。
   useEffect(() => {
     if (transpose !== 0) applyTranspose(transpose, tracks);
+    if (accomp && api?.player && api.score) {
+      const chs = enableAccompaniment(api, { ...DEFAULT_ACCOMP, volume: accompVol / 100 });
+      if (chs) setAccompChs(chs);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracks]);
 
@@ -518,6 +528,24 @@ export default function PlayerBar({
     }
     api.player.applyTranspositionPitches(map);
     onTransposeChange?.(semitones);
+  };
+  // 伴奏开关：开 = 注入鼓/贝斯/垫事件后整体替换播放 midi（保留播放位置）；
+  // 关 = loadMidiForScore 还原。重载谱(tracks 变化)时开着就重新注入
+  const toggleAccomp = () => {
+    if (!api?.player) return;
+    const next = !accomp;
+    if (next) {
+      const chs = enableAccompaniment(api, { ...DEFAULT_ACCOMP, volume: accompVol / 100 });
+      if (!chs || chs.length === 0) {
+        showToast({ message: t("伴奏开启失败：谱面还没准备好") });
+        return;
+      }
+      setAccompChs(chs);
+    } else {
+      disableAccompaniment(api);
+      setAccompChs([]);
+    }
+    setAccomp(next);
   };
   const toggleMetronome = () => {
     const next = !metronome;
@@ -992,6 +1020,49 @@ export default function PlayerBar({
                 />
                 {t("预备拍")}
               </label>
+            </div>
+          </div>
+        </div>
+
+        {/* 伴奏（鼓+贝斯+和弦垫）：hover 弹出音量面板 */}
+        <div className="group/accomp relative flex items-center">
+          <button
+            onClick={toggleAccomp}
+            className={`grid h-8 w-8 place-items-center rounded-full border ${
+              accomp
+                ? "border-ink/60 bg-ink/10 text-ink"
+                : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+            }`}
+            title={t("伴奏（鼓+贝斯+和弦垫）")}
+            aria-label={t("伴奏")}
+            aria-pressed={accomp}
+          >
+            <IconBand size={14} />
+          </button>
+          <div className="pointer-events-none absolute bottom-full left-1/2 z-20 -translate-x-1/2 pb-1.5 opacity-0 transition-opacity duration-150 group-focus-within/accomp:pointer-events-auto group-focus-within/accomp:opacity-100 group-hover/accomp:pointer-events-auto group-hover/accomp:opacity-100">
+            <div className="rounded-lg border border-hair bg-paper-bright px-3 py-2 shadow-lg">
+              <label
+                className="flex items-center gap-2 whitespace-nowrap text-xs text-bind/60"
+                title={t("伴奏音量")}
+              >
+                {t("伴奏音量")}
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={accompVol}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setAccompVol(v);
+                    if (accomp && api?.player) {
+                      for (const ch of accompChs) api.player.setChannelVolume(ch, v / 100);
+                    }
+                  }}
+                  className="w-28 accent-ink"
+                  aria-label={t("伴奏音量")}
+                />
+              </label>
+              <div className="mt-1.5 text-[10px] text-bind/45">{t("鼓 · 贝斯 · 和弦垫")}</div>
             </div>
           </div>
         </div>

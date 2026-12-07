@@ -223,3 +223,14 @@ export function IconSun(props: IconProps) {
     </Svg>
   );
 }
+
+export function IconBand(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <ellipse cx="7" cy="18" rx="2.4" ry="1.8" />
+      <ellipse cx="17.5" cy="16" rx="2.4" ry="1.8" />
+      <path d="M9.4 18V7l10.5-2v11" />
+      <path d="M9.4 10.5l10.5-2" />
+    </Svg>
+  );
+}

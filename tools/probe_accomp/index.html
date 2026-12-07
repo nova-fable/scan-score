@@ -1,0 +1,187 @@
+<!doctype html>
+<!-- P10 探针：真实 score.xml → MidiFileGenerator → 注入鼓/贝斯/垫事件（复刻 src/lib/accompaniment.ts）
+     → player.loadMidiFile → 验证 (1) midiLoaded 且 endTick/endTime 不变 (2) 注入事件数 (3) 离线渲染有声音 -->
+<html>
+<head><meta charset="utf-8" /><title>probe-accomp</title></head>
+<body>
+<div id="el" style="width:800px"></div>
+<pre id="result">RUNNING</pre>
+<script src="/node_modules/@coderline/alphatab/dist/alphaTab.min.js"></script>
+<script>
+const out = (m) => { document.getElementById("result").textContent = m; };
+const log = [];
+const emit = (k, v) => { log.push(`${k}=${v}`); out(log.join("\n")); };
+window.onerror = (m, s, l) => out("ERROR " + m + " @" + s + ":" + l);
+const QUARTER = 480, PERC = 9, BASS = 14, PAD = 15;
+(async () => {
+  try {
+    const xml = new Uint8Array(await (await fetch("score.xml")).arrayBuffer());
+    const api = new alphaTab.AlphaTabApi(document.getElementById("el"), {
+      core: { fontDirectory: "/font/", logLevel: alphaTab.LogLevel.Warning },
+      player: { enablePlayer: true, soundFont: "/soundfont/GeneralUser.sf2" },
+    });
+    await new Promise((res, rej) => {
+      api.playerReady.on(res);
+      api.error.on((e) => rej(new Error(e?.message ?? e)));
+      api.load(xml);
+    });
+    emit("base_endTick", api.endTick);
+    emit("base_endTime", Math.round(api.endTime));
+
+    // ---- 复刻 buildAccompaniedMidi ----
+    const file = new alphaTab.midi.MidiFile();
+    new alphaTab.midi.MidiFileGenerator(api.score, null, new alphaTab.midi.AlphaSynthMidiFileHandler(file)).generate();
+    const baseEvents = file.events.length;
+    const addNote = (tick, ch, key, vel, dur) => {
+      file.addEvent(new alphaTab.midi.NoteOnEvent(0, tick, ch, key, vel));
+      file.addEvent(new alphaTab.midi.NoteOffEvent(0, tick + Math.max(1, dur), ch, key, 0));
+    };
+    const addNote2 = (f, tick, ch, key, vel, dur) => {
+      f.addEvent(new alphaTab.midi.NoteOnEvent(0, tick, ch, key, vel));
+      f.addEvent(new alphaTab.midi.NoteOffEvent(0, tick + Math.max(1, dur), ch, key, 0));
+    };
+    let drumEv = 0, bassEv = 0, padEv = 0;
+    const inject = (f) => {
+      const add = (tick, ch, key, vel, dur) => {
+        f.addEvent(new alphaTab.midi.NoteOnEvent(0, tick, ch, key, vel));
+        f.addEvent(new alphaTab.midi.NoteOffEvent(0, tick + Math.max(1, dur), ch, key, 0));
+      };
+      f.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, PERC, 0));
+      f.addEvent(new alphaTab.midi.ControlChangeEvent(0, 0, PERC, alphaTab.midi.ControllerType.VolumeCoarse, 70));
+      f.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, BASS, 33));
+      f.addEvent(new alphaTab.midi.ControlChangeEvent(0, 0, BASS, alphaTab.midi.ControllerType.VolumeCoarse, 70));
+      f.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, PAD, 89));
+      f.addEvent(new alphaTab.midi.ControlChangeEvent(0, 0, PAD, alphaTab.midi.ControllerType.VolumeCoarse, 49));
+      for (const mb of api.tickCache.masterBars) {
+        const start = mb.start, end = mb.end;
+        if (end - start < QUARTER / 2) continue;
+        const num = mb.masterBar.timeSignatureNumerator;
+        const den = mb.masterBar.timeSignatureDenominator;
+        const barTicks = num * (4 * QUARTER / den);
+        add(start, PERC, 36, 95, QUARTER/4); drumEv++;
+        if (num >= 4) { add(start + 2*QUARTER, PERC, 36, 90, QUARTER/4); drumEv++; }
+        add(start + QUARTER, PERC, 38, 85, QUARTER/4); drumEv++;
+        if (num >= 4) { add(start + 3*QUARTER, PERC, 38, 85, QUARTER/4); drumEv++; }
+        for (let off = 0; off < barTicks; off += QUARTER/2) { add(start+off, PERC, 42, off%QUARTER===0?65:45, QUARTER/8); drumEv++; }
+        const pcs = new Set(); let root = 127; let found = false;
+        for (const tr of api.score.tracks) for (const st of tr.staves) {
+          const bar = st.bars[mb.masterBar.index]; if (!bar) continue;
+          for (const v of bar.voices) for (const b of v.beats) for (const n of b.notes) {
+            if (n.isDead) continue; found = true; pcs.add(n.realValue % 12); if (n.realValue < root) root = n.realValue;
+          }
+        }
+        if (found) {
+          const bass = Math.max(28, Math.min(55, root - 12));
+          add(start, BASS, bass, 80, Math.min(barTicks/2, end-start-10)); bassEv++;
+          if (barTicks > QUARTER) add(start + Math.floor(barTicks/2), BASS, bass+7 > 60 ? bass : bass+7, 70, Math.floor(barTicks/2)-10);
+          for (const k of [...pcs].slice(0,3).map(pc=>48+pc)) { add(start, PAD, k, 42, Math.min(barTicks, end-start)-15); padEv++; }
+        }
+      }
+    };
+    inject(file);
+    emit("base_events", baseEvents);
+    emit("drum_notes", drumEv); emit("bass_notes", bassEv); emit("pad_notes", padEv);
+    emit("total_events", file.events.length);
+    // 校验注入后事件序列：非法 tick（NaN/负/乱序）会破坏整个合成
+    let bad = [];
+    for (const tr of file.tracks) {
+      let prev = -1;
+      for (const e of tr.events) {
+        if (!Number.isFinite(e.tick) || e.tick < 0 || e.tick < prev) {
+          bad.push(`t=${e.tick} prev=${prev} type=${e.type} ch=${e.channel ?? "?"}`);
+          if (bad.length > 5) break;
+        }
+        prev = e.tick;
+      }
+    }
+    emit("bad_events", bad.length ? bad.join(" | ") : "none");
+
+    emit("file_tracks", file.tracks.length);
+
+    // ---- 整体替换播放 midi ----
+    const loaded = new Promise((res) => api.midiLoaded.on(res));
+    api.player.loadMidiFile(file);
+    await loaded;
+    emit("file_events_after_load", file.events.length);
+    emit("merged_endTick", api.endTick);
+    emit("merged_endTime", Math.round(api.endTime));
+    emit("tick_axis_same", (api.endTick === Number(log[0].split("=")[1])) ? "YES" : "DIFF=" + api.endTick);
+
+    // ---- 独立 AlphaSynth 离线渲染 merged midi 前 ~8s，验证确有声音 ----
+    const stub = { open(){}, play(){}, pause(){}, stop(){}, seek(){}, destroy(){},
+      addSamples(){}, resetSamples(){}, activate(){},
+      ready: { on(){}, off(){} }, samplesPlayed: { on(){}, off(){} }, sampleRequest: { on(){}, off(){} },
+      sampleRate: 44100, enumerateOutputDevices: () => Promise.resolve([]),
+      setOutputDevice: () => Promise.resolve(), getOutputDevice: () => Promise.resolve(null) };
+    const synth = new alphaTab.synth.AlphaSynth(stub, 500);
+    const sf2 = new Uint8Array(await (await fetch("soundfont/GeneralUser.sf2")).arrayBuffer());
+    await new Promise((res) => { synth.soundFontLoaded.on(res); synth.loadSoundFont(sf2, false); });
+    const opts = new alphaTab.synth.AudioExportOptions();
+    opts.sampleRate = 44100;
+    // 对照：同一 synth 渲染「未注入」的原始 midi，隔离是否为合成器初始化问题
+    const baseFile = new alphaTab.midi.MidiFile();
+    new alphaTab.midi.MidiFileGenerator(api.score, null, new alphaTab.midi.AlphaSynthMidiFileHandler(baseFile)).generate();
+    const exB = synth.exportAudio(opts, baseFile, [], new Map());
+    let baseMax = 0;
+    for (let i = 0; i < 8; i++) {
+      const c = exB.render(500);
+      if (!c) break;
+      for (let j = 0; j < c.samples.length; j += 97) { const a = Math.abs(c.samples[j]); if (a > baseMax) baseMax = a; }
+    }
+    emit("base_synth_max_abs", baseMax.toFixed(3));
+    // 二分：drums / drums+bass / drums+bass+pad 三个变体各渲染 4s 定位罪魁
+    const variant = (parts, n = 999) => {
+      const f = new alphaTab.midi.MidiFile();
+      new alphaTab.midi.MidiFileGenerator(api.score, null, new alphaTab.midi.AlphaSynthMidiFileHandler(f)).generate();
+      const add = (tick, ch, key, vel, dur) => {
+        f.addEvent(new alphaTab.midi.NoteOnEvent(0, tick, ch, key, vel));
+        f.addEvent(new alphaTab.midi.NoteOffEvent(0, tick + Math.max(1, dur), ch, key, 0));
+      };
+      f.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, PERC, 0));
+      if (parts.includes("b")) f.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, BASS, 33));
+      if (parts.includes("p")) f.addEvent(new alphaTab.midi.ProgramChangeEvent(0, 0, PAD, 89));
+      for (const mb of api.tickCache.masterBars.slice(0, n)) {
+        const start = mb.start;
+        if (parts.includes("d")) {
+          add(start, PERC, 36, 95, QUARTER/4);
+          add(start + QUARTER, PERC, 38, 85, QUARTER/4);
+          for (let off = 0; off < 1920; off += QUARTER/2) add(start+off, PERC, 42, 55, QUARTER/8);
+        }
+        if (parts.includes("b")) add(start, BASS, 40, 80, 400);
+        if (parts.includes("p")) { add(start, PAD, 48, 42, 1800); add(start, PAD, 52, 42, 1800); add(start, PAD, 55, 42, 1800); }
+      }
+      const added = f.events.filter(e => e.channel === PERC || e.channel === BASS || e.channel === PAD);
+      emit("inj_" + parts + n, JSON.stringify({
+        mb0_start: api.tickCache.masterBars[0].start,
+        mb0_end: api.tickCache.masterBars[0].end,
+        n_added: added.length,
+        first3: added.slice(0, 3).map(e => `${e.type}@${e.tick} ch${e.channel}`),
+        total: f.events.length,
+        badInj: added.filter(e => !Number.isFinite(e.tick)).length,
+      }));
+      const ex = synth.exportAudio(opts, f, [], new Map());
+      let m = 0, chunks = 0, firstNz = -1;
+      try {
+        for (let i = 0; i < 8; i++) {
+          const c = ex.render(500);
+          if (!c) break;
+          chunks++;
+          for (let j = 0; j < c.samples.length; j++) {
+            const a = Math.abs(c.samples[j]);
+            if (a > m) m = a;
+            if (firstNz < 0 && a > 0.001) firstNz = i * 500 + Math.round(j / 2 / 44.1);
+          }
+        }
+      } catch (e) { return "THREW " + (e?.message ?? e); }
+      return `m=${m.toFixed(3)} chunks=${chunks} firstNz_ms=${firstNz}`;
+    };
+    emit("v_d1", variant("d", 1));
+    emit("v_d4", variant("d", 4));
+    emit("v_d20", variant("d", 20));
+    emit("v_full", variant("dbp"));
+    out("RESULT\n" + log.join("\n") + "\nDONE");
+  } catch (e) { out("ERROR " + (e?.message ?? e)); }
+})();
+</script>
+</body>
+</html>
