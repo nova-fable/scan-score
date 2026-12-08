@@ -591,13 +591,13 @@ export default function LibraryPage() {
             }}
             placeholder={t("搜索标题 / 作曲者…")}
             aria-label={t("搜索标题或作曲者")}
-            className="w-56 rounded-lg border border-hair-strong bg-paper-bright px-3 py-1.5 text-sm text-bind outline-none placeholder:text-bind/45 focus:border-ink"
+            className="h-[30px] w-56 rounded-lg border border-hair-strong bg-paper-bright px-3 text-sm text-bind outline-none placeholder:text-bind/45 focus:border-ink"
           />
           <select
             value={instrument}
             onChange={(e) => setInstrument(e.target.value)}
             aria-label="按乐器筛选"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             <option value="">{t("全部乐器")}</option>
             <option value="piano">{t("钢琴")}</option>
@@ -608,7 +608,7 @@ export default function LibraryPage() {
             value={status}
             onChange={(e) => setStatus(e.target.value)}
             aria-label="按状态筛选"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             {STATUS_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>
@@ -620,7 +620,7 @@ export default function LibraryPage() {
             value={tag}
             onChange={(e) => setTag(e.target.value)}
             aria-label="按标签筛选"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             <option value="">全部标签</option>
             {allTags.map((t) => (
@@ -633,7 +633,7 @@ export default function LibraryPage() {
             value={sort}
             onChange={(e) => setSort(e.target.value as "default" | "title")}
             aria-label="排序方式"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             <option value="default">{t("排序：添加顺序")}</option>
             <option value="title">{t("排序：标题")}</option>
@@ -642,10 +642,10 @@ export default function LibraryPage() {
             onClick={() => setMarkedOnly((v) => !v)}
             aria-pressed={markedOnly}
             title={t("只看有小节批注的曲子")}
-            className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm ${
+            className={`h-[30px] whitespace-nowrap rounded-lg border px-2.5 text-sm ${
               markedOnly
                 ? "border-ink/50 bg-ink/10 font-semibold text-ink"
-                : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+                : "border-hair-strong bg-paper-bright text-bind hover:bg-paper-dim"
             }`}
           >
             {t("有标记")}
