@@ -228,10 +228,11 @@ pub fn prepare_input(input: &Path, target_width: u32) -> PathBuf {
                 input.to_path_buf()
             }
         }
-        Ok((w, _)) if w < MIN_WIDTH => {
+        Ok((w, h)) if w < MIN_WIDTH && upscale_width(w, h, target_width) > w => {
+            let width = upscale_width(w, h, target_width);
             let upscaled = input.with_extension("upscaled.png");
-            if sips_resample(input, target_width, &upscaled) {
-                log::info!("识别输入分辨率 {w}px 偏低，已放大至 {target_width}px");
+            if sips_resample(input, width, &upscaled) {
+                log::info!("识别输入分辨率 {w}px 偏低，已放大至 {width}px");
                 upscaled
             } else {
                 log::warn!("图片放大失败，用原图识别");
@@ -240,6 +241,13 @@ pub fn prepare_input(input: &Path, target_width: u32) -> PathBuf {
         }
         _ => input.to_path_buf(),
     }
+}
+
+/// 放大目标宽度：不超过 `target`，且放大后像素不超过 `PIXEL_BUDGET`（长图如文件夹拼接结果，
+/// 直接放大到目标宽会超上限被 Audiveris 整张拒收）。返回值不大于 `w` 表示不应放大。
+pub fn upscale_width(w: u32, h: u32, target: u32) -> u32 {
+    let cap = (PIXEL_BUDGET as f64 * w as f64 / h.max(1) as f64).sqrt().floor() as u32;
+    target.min(cap)
 }
 
 /// sips 等比重采样到指定宽度（保持宽高比），成功返回 true
@@ -921,6 +929,18 @@ mod tests {
         // 普通页在该 DPI 下同样过检
         let small_px = 595.28 * dpi as f64 / 72.0 * (841.89 * dpi as f64 / 72.0);
         assert!(small_px <= PIXEL_BUDGET as f64);
+    }
+
+    #[test]
+    fn upscale_respects_pixel_budget() {
+        // 文件夹拼接出的长图：宽小、很高，直接放大到 2400 会超像素上限（Too large image）
+        let (w, h) = (1000u32, 12000u32);
+        let tw = upscale_width(w, h, 2400);
+        assert!(tw > w, "仍应放大: {tw}");
+        let px = tw as u64 * (h as u64 * tw as u64 / w as u64);
+        assert!(px <= PIXEL_BUDGET, "放大后 {px} 超预算");
+        // 普通小图不受影响：按目标宽放大
+        assert_eq!(upscale_width(1000, 1000, 2400), 2400);
     }
 
     #[test]
