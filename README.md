@@ -15,6 +15,9 @@
   <p><b>曲库书架</b> · 播放与练习（循环段落 / 节拍器 / 录音 / 移调）</p>
   <img src="docs/screenshot-stats.png" width="49%" alt="练习统计" />
   <p><b>练习统计</b> · 近 7 天与每曲合计</p>
+  <img src="docs/screenshot-score.png" width="49%" alt="曲谱详情" />
+  <img src="docs/screenshot-proofread.png" width="49%" alt="原图对照校对" />
+  <p><b>曲谱详情</b> · 文件夹合并导入的乐谱，直接播放 &nbsp;|&nbsp; <b>原图对照</b> · 校对编辑器，左原图右谱面</p>
 </div>
 
 ---
@@ -42,6 +45,10 @@
 | Windows | `*.msi` / `*.exe` | 🧪 实验性（CI 构建中） |
 
 应用内含 Audiveris 引擎与音源，五线谱识别完全离线；只有「AI 六线谱转录」为可选联网功能（需在设置页填入自己的模型 API Key）。
+
+## 📚 文档
+
+- [导入与识别指南](docs/import-and-recognition.md)：导入方式（文件夹 / 合并 / 粘贴）、识别预处理、六线谱回退、识别失败排查、数据目录
 
 ## 🚀 开发
 

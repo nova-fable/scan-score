@@ -15,6 +15,9 @@
   <p><b>Library shelf</b> · Playback &amp; practice (loop segments / metronome / recording / transpose)</p>
   <img src="docs/screenshot-stats.png" width="49%" alt="Practice stats" />
   <p><b>Practice stats</b> · last 7 days and per-score totals</p>
+  <img src="docs/screenshot-score.png" width="49%" alt="Score detail" />
+  <img src="docs/screenshot-proofread.png" width="49%" alt="Proofreading with original scan" />
+  <p><b>Score detail</b> · a score merged from a folder of images, ready to play &nbsp;|&nbsp; <b>Proofreading</b> · original scan beside the rendered score</p>
 </div>
 
 ---
@@ -42,6 +45,10 @@ Grab an installer from [Releases](https://github.com/nova-fable/scan-score/relea
 | Windows | `*.msi` / `*.exe` | 🧪 Experimental (built by CI) |
 
 The Audiveris engine and soundfont are bundled — staff-notation recognition works fully offline. Only "AI TAB transcription" is an optional online feature (bring your own model API key in Settings).
+
+## 📚 Docs
+
+- [Import & recognition guide](docs/import-and-recognition.md) (in Chinese): import methods (folder / merged / paste), recognition preprocessing, TAB fallback, troubleshooting, data directory
 
 ## 🚀 Development
 
