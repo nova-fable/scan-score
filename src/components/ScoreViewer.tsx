@@ -228,6 +228,10 @@ export default function ScoreViewer({
       cbRef.current?.onPosition?.(args.currentTime, args.endTime, args.currentTick);
     });
     api.playerFinished.on(() => {
+      // alphaTab 在 A-B 循环「回绕」时也会触发 finished —— 那时音乐其实还在继续。
+      // 若把它当成「播完了」：播放按钮退回▶，且依赖 playing 的逻辑（自动速度爬梯等）全失效。
+      // 判据：播放器仍处于 Playing 就不算结束。
+      if (api.playerState === synth.PlayerState.Playing) return;
       cbRef.current?.onFinished?.();
     });
     api.noteMouseDown.on((note) => {

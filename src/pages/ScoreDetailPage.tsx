@@ -162,10 +162,17 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const [audioPct, setAudioPct] = useState<number | null>(null);
   const [audioEncoding, setAudioEncoding] = useState(false);
   const practiceRef = useRef<PracticeState | null>(null);
+  /// 已与服务端练习状态对齐过的曲子 id：只对齐一次。
+  /// 不能每次渲染都拿查询数据覆盖 practiceRef —— 查询数据是旧的（React Query 不会
+  /// 因为本地保存而刷新），下一次 schedulePractice 落库时会拿这份旧数据当基底，
+  /// 把刚改的字段（自动爬梯开关、A-B 区间…）悄悄冲回默认值。
+  const practiceSyncedFor = useRef<string | null>(null);
+  if (practice.data && practiceSyncedFor.current !== scoreId) {
+    practiceSyncedFor.current = scoreId;
+    practiceRef.current = practice.data;
+  }
   // 打印导出用:包住 ScoreViewer 以便收集渲染好的谱面 SVG
   const viewerRef = useRef<HTMLDivElement | null>(null);
-  practiceRef.current = practice.data ?? null;
-
   // 跨会话恢复的循环状态也要点亮查看器的位置指示
   useEffect(() => {
     if (practice.data) setLoopActive(practice.data.loopEnabled);

@@ -164,15 +164,30 @@ export function buildAccompaniedMidi(
   return { file, channels };
 }
 
+/// alphaTab 的 midiLoaded 是「带值的」事件：MIDI 已加载时，新订阅者会被**同步**回调一次。
+/// 所以回调里不能引用还没初始化的 const（TDZ），也不能把「旧 MIDI 的那次同步回调」
+/// 当成「新 MIDI 加载完成」——那会把播放位置恢复到错误的时刻。
+/// 判据：回调触发时 unsub 还没赋值 = 订阅期间的同步回调（旧 MIDI），忽略；
+/// 赋值之后再触发 = 新 MIDI 加载完成，此时才恢复播放位置并退订。
+function onMidiLoaded(api: AlphaTabApi, onLoaded: () => void): () => void {
+  let unsub: (() => void) | null = null;
+  const handler = () => {
+    if (unsub === null) return; // 订阅期间的同步回调（旧 MIDI），忽略
+    unsub();
+    onLoaded();
+  };
+  unsub = api.midiLoaded.on(handler);
+  return () => unsub?.();
+}
+
 /// 开伴奏：注入事件并整体替换播放 midi（光标/循环 tick 轴不变），然后恢复播放位置。
 /// 返回实际使用的伴奏通道（供音量控制），失败返回 null。
 export function enableAccompaniment(api: AlphaTabApi, opts: AccompOptions = DEFAULT_ACCOMP): number[] | null {
   const tick = api.player?.tickPosition ?? 0;
   const built = buildAccompaniedMidi(api, opts);
   if (!built || !api.player) return null;
-  const un = api.midiLoaded.on(() => {
-    un();
-    api.player!.tickPosition = tick;
+  onMidiLoaded(api, () => {
+    if (api.player) api.player.tickPosition = tick;
   });
   api.player.loadMidiFile(built.file);
   return built.channels;
@@ -181,8 +196,7 @@ export function enableAccompaniment(api: AlphaTabApi, opts: AccompOptions = DEFA
 /// 关伴奏：重新生成原始谱 midi 并恢复位置
 export function disableAccompaniment(api: AlphaTabApi): void {
   const tick = api.player?.tickPosition ?? 0;
-  const un = api.midiLoaded.on(() => {
-    un();
+  onMidiLoaded(api, () => {
     if (api.player) api.player.tickPosition = tick;
   });
   api.loadMidiForScore();
