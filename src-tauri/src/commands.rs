@@ -1115,12 +1115,14 @@ pub fn get_app_info(state: Ctx) -> Result<AppInfo, String> {
 #[tauri::command]
 pub async fn pick_save_path(file_name: String, ext: String, app: AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 必须是 save_file（保存面板）：pick_file 会弹出「打开文件」面板，
+        // 用户只能挑一个已存在的文件，没法命名/选保存位置——导出体验直接坏掉
         let path = app
             .dialog()
             .file()
             .set_file_name(&file_name)
             .add_filter(&format!("{ext} 文件"), &[ext.as_str()])
-            .blocking_pick_file();
+            .blocking_save_file();
         Ok(path
             .map(|p| p.into_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
             .filter(|s| !s.is_empty()))
@@ -1350,7 +1352,7 @@ pub async fn pick_backup_target(app: AppHandle) -> Result<Option<String>, String
             .file()
             .set_file_name("scan-score-backup.zip")
             .add_filter("备份文件", &["zip"])
-            .blocking_pick_file()
+            .blocking_save_file()
             .and_then(|f| f.into_path().ok())
             .map(|p| p.to_string_lossy().into_owned()))
     })

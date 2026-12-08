@@ -1,7 +1,14 @@
-/// WAV → MP3 编码：ffmpeg.wasm 单线程 core（core 文件在 public/ffmpeg/，
-/// 约 32MB，首次导出 MP3 才实例化；module worker 走 import() 路径加载 ESM core）。
+/// WAV → MP3 编码：ffmpeg.wasm 单线程 core（约 32MB，首次导出 MP3 才实例化）。
+///
+/// core 不能放在 public/ 再用绝对路径 import：@ffmpeg/ffmpeg 的 worker 是 module worker，
+/// 走 `await import(coreURL)`；Vite dev 拒绝把 /public 下的文件当模块导入
+/// （"This file is in /public and will be copied as-is ... should not be imported"），
+/// 导出 MP3 直接报错。改用 `?url` 让 Vite 把 npm 包里的 core/wasm 当资源发出来：
+/// dev 下同源可 import，打包后落到 assets/，仓库里也不用再塞 32MB 二进制。
 
 import { FFmpeg } from "@ffmpeg/ffmpeg";
+import coreUrl from "@ffmpeg/core?url";
+import wasmUrl from "@ffmpeg/core/wasm?url";
 
 let instance: FFmpeg | null = null;
 let loading: Promise<FFmpeg> | null = null;
@@ -11,8 +18,8 @@ export function loadFfmpeg(): Promise<FFmpeg> {
   loading ??= (async () => {
     const ff = new FFmpeg();
     await ff.load({
-      coreURL: "/ffmpeg/ffmpeg-core.js",
-      wasmURL: "/ffmpeg/ffmpeg-core.wasm",
+      coreURL: coreUrl,
+      wasmURL: wasmUrl,
     });
     instance = ff;
     return ff;
