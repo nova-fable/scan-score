@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::model::{
-    AbSegment, DailyPractice, Job, Playlist, PlaylistItem, PracticeState, PracticeStatRow, Score,
-    ScoreQuery, TempoRow, TempoStatRow,
+    AbSegment, BarMark, DailyPractice, Job, Playlist, PlaylistItem, PracticeGoals, PracticeState,
+    PracticeStatRow, PracticeSuggestion, Score, ScoreQuery, TempoRow, TempoStatRow,
 };
 
 /// 线程安全的数据库连接包装
@@ -94,6 +94,13 @@ impl Db {
         if !Self::column_exists(conn, "scores", "has_edits")? {
             conn.execute_batch("ALTER TABLE scores ADD COLUMN has_edits INTEGER NOT NULL DEFAULT 0;")?;
         }
+        // 增量迁移：导入源文件内容哈希（去重）
+        if !Self::column_exists(conn, "scores", "content_hash")? {
+            conn.execute_batch(
+                "ALTER TABLE scores ADD COLUMN content_hash TEXT;
+                 CREATE INDEX IF NOT EXISTS idx_scores_hash ON scores(content_hash);",
+            )?;
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS ab_segments (
@@ -145,6 +152,27 @@ impl Db {
                  ALTER TABLE practice_log ADD COLUMN segment_id TEXT;",
             )?;
         }
+        // 增量迁移：自动速度爬梯开关与步进
+        if !Self::column_exists(conn, "practice_state", "ladder_enabled")? {
+            conn.execute_batch(
+                "ALTER TABLE practice_state ADD COLUMN ladder_enabled INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE practice_state ADD COLUMN ladder_step INTEGER NOT NULL DEFAULT 2;",
+            )?;
+        }
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS marks (
+                id         TEXT PRIMARY KEY,
+                score_id   TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
+                bar_index  INTEGER NOT NULL,
+                kind       TEXT NOT NULL,
+                text       TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(score_id, bar_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_marks_score ON marks(score_id);
+            "#,
+        )?;
         Ok(())
     }
 
@@ -188,6 +216,7 @@ fn row_to_score(row: &Row) -> rusqlite::Result<Score> {
         tags,
         reference_url: row.get("reference_url")?,
         has_edits: row.get::<_, Option<i64>>("has_edits").ok().flatten().unwrap_or(0) != 0,
+        content_hash: row.get("content_hash").ok().flatten(),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -219,8 +248,8 @@ impl Db {
         conn.execute(
             "INSERT INTO scores (id, title, composer, instrument, source_type, status,
                  original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                 reference_url, has_edits, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 reference_url, has_edits, content_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 score.id,
                 score.title,
@@ -237,6 +266,7 @@ impl Db {
                 score.error_message,
                 score.reference_url,
                 score.has_edits as i64,
+                score.content_hash,
                 score.created_at,
                 score.updated_at,
             ],
@@ -249,7 +279,7 @@ impl Db {
         let mut sql = String::from(
             "SELECT id, title, composer, instrument, source_type, status,
                     original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                    reference_url, has_edits, created_at, updated_at
+                    reference_url, has_edits, content_hash, created_at, updated_at
              FROM scores WHERE 1=1",
         );
         let mut binds: Vec<String> = Vec::new();
@@ -283,12 +313,134 @@ impl Db {
         conn.query_row(
             "SELECT id, title, composer, instrument, source_type, status,
                     original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
-                    reference_url, has_edits, created_at, updated_at
+                    reference_url, has_edits, content_hash, created_at, updated_at
              FROM scores WHERE id = ?1",
             params![id],
             row_to_score,
         )
         .optional()
+    }
+
+    /// 按内容哈希查条目（导入去重）
+    pub fn find_score_by_hash(&self, hash: &str) -> Result<Option<Score>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.query_row(
+            "SELECT id, title, composer, instrument, source_type, status,
+                    original_path, musicxml_path, cover_path, pages_json, tags_json, page_count, error_message,
+                    reference_url, has_edits, content_hash, created_at, updated_at
+             FROM scores WHERE content_hash = ?1 LIMIT 1",
+            params![hash],
+            row_to_score,
+        )
+        .optional()
+    }
+
+    /// 老库回填：content_hash 为 NULL 的条目（id + 原图路径）
+    pub fn scores_missing_hash(&self) -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path FROM scores WHERE content_hash IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_content_hash(&self, id: &str, hash: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE scores SET content_hash = ?2 WHERE id = ?1",
+            params![id, hash],
+        )?;
+        Ok(())
+    }
+
+    /// 覆盖导入：保留条目 id/元数据/练习数据，替换原文件并回到待识别状态
+    pub fn replace_score_original(
+        &self,
+        id: &str,
+        original_path: &str,
+        source_type: &str,
+        status: &str,
+        musicxml_path: Option<&str>,
+        cover_path: Option<&str>,
+        page_count: i64,
+        content_hash: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE scores SET original_path = ?2, source_type = ?3, status = ?4,
+                    musicxml_path = ?5, cover_path = ?6, page_count = ?7,
+                    content_hash = ?8, pages_json = NULL, error_message = NULL,
+                    has_edits = 0, updated_at = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                original_path,
+                source_type,
+                status,
+                musicxml_path,
+                cover_path,
+                page_count,
+                content_hash,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 批量整理：标题/乐器/加标签/移除标签，None/空集 = 不动该字段
+    pub fn batch_update_scores(
+        &self,
+        ids: &[String],
+        title: Option<&str>,
+        instrument: Option<&str>,
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<(), rusqlite::Error> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now();
+        for id in ids {
+            if let Some(t) = title.filter(|t| !t.is_empty()) {
+                tx.execute(
+                    "UPDATE scores SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, t, now],
+                )?;
+            }
+            if let Some(i) = instrument.filter(|i| !i.is_empty()) {
+                tx.execute(
+                    "UPDATE scores SET instrument = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, i, now],
+                )?;
+            }
+            if !add_tags.is_empty() || !remove_tags.is_empty() {
+                let cur: Option<String> = tx
+                    .query_row(
+                        "SELECT tags_json FROM scores WHERE id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let mut tags: Vec<String> = cur
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                tags.retain(|tg| !remove_tags.contains(tg));
+                for t in add_tags {
+                    if !tags.contains(t) {
+                        tags.push(t.clone());
+                    }
+                }
+                let json = serde_json::to_string(&tags).unwrap_or_default();
+                tx.execute(
+                    "UPDATE scores SET tags_json = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, json, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_score_meta(
@@ -534,6 +686,60 @@ impl Db {
         Ok(())
     }
 
+    // ---- 小节标记 ----
+
+    pub fn list_marks(&self, score_id: &str) -> Result<Vec<BarMark>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, score_id, bar_index, kind, text, created_at FROM marks
+             WHERE score_id = ?1 ORDER BY bar_index",
+        )?;
+        let rows = stmt.query_map(params![score_id], |row| {
+            Ok(BarMark {
+                id: row.get(0)?,
+                score_id: row.get(1)?,
+                bar_index: row.get(2)?,
+                kind: row.get(3)?,
+                text: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// upsert：同小节重复打标改 kind/text
+    pub fn upsert_mark(&self, mark: &BarMark) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO marks (id, score_id, bar_index, kind, text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(score_id, bar_index) DO UPDATE SET kind = excluded.kind, text = excluded.text",
+            params![
+                mark.id,
+                mark.score_id,
+                mark.bar_index,
+                mark.kind,
+                mark.text,
+                mark.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mark(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("DELETE FROM marks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 有标记的曲目 id（曲库「有标记」筛选用）
+    pub fn score_ids_with_marks(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT score_id FROM marks")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
+    }
+
     // ---- 练习统计 ----
 
     pub fn add_practice_log(
@@ -641,6 +847,123 @@ impl Db {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// 练习打卡总览：目标分钟 + 今日秒数 + streak + 推荐
+    pub fn practice_goals(&self) -> Result<PracticeGoals, rusqlite::Error> {
+        let goal_min: i64 = self
+            .get_setting("practice_goal_min")?
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(15)
+            .max(0);
+        let today_seconds = {
+            let conn = self.0.lock().unwrap();
+            conn.query_row(
+                "SELECT COALESCE(SUM(seconds), 0) FROM practice_log WHERE date(played_at) = date('now')",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok(PracticeGoals {
+            goal_min,
+            today_seconds,
+            streak: self.practice_streak(goal_min * 60)?,
+            suggestions: self.practice_suggestions(3)?,
+        })
+    }
+
+    /// 连续达标天数：日秒数 >= goal_seconds（0/负 = 练过就算）算达标；
+    /// 今天还没练满时从昨天往回数（进行中不算断）。
+    pub fn practice_streak(&self, goal_seconds: i64) -> Result<i64, rusqlite::Error> {
+        let need = goal_seconds.max(1);
+        let by_day: std::collections::HashMap<String, i64> = {
+            let conn = self.0.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT date(played_at) AS day, SUM(seconds) FROM practice_log
+                 WHERE date(played_at) >= date('now', '-400 days')
+                 GROUP BY day",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut day = chrono::Utc::now().date_naive();
+        let mut streak = 0i64;
+        let mut first = true;
+        loop {
+            let secs = *by_day
+                .get(&day.format("%Y-%m-%d").to_string())
+                .unwrap_or(&0);
+            if secs >= need {
+                streak += 1;
+            } else if first {
+                // 今天还没练满：streak 从昨天往回数
+                first = false;
+                day -= chrono::Duration::days(1);
+                continue;
+            } else {
+                break;
+            }
+            first = false;
+            day -= chrono::Duration::days(1);
+        }
+        Ok(streak)
+    }
+
+    /// 「今天该练哪首」：最久没练优先，同久则距目标 BPM 最近（gap 最小）者优先
+    pub fn practice_suggestions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PracticeSuggestion>, rusqlite::Error> {
+        let rows = {
+            let conn = self.0.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title,
+                        MAX(pl.played_at) AS last_played,
+                        ps.target_bpm,
+                        (SELECT MAX(p2.bpm) FROM practice_log p2 WHERE p2.score_id = s.id) AS max_bpm
+                 FROM scores s
+                 LEFT JOIN practice_log pl ON pl.score_id = s.id
+                 LEFT JOIN practice_state ps ON ps.score_id = s.id
+                 WHERE s.status = 'ready'
+                 GROUP BY s.id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let today = chrono::Utc::now().date_naive();
+        let mut out: Vec<PracticeSuggestion> = rows
+            .into_iter()
+            .map(|(score_id, title, last, target, max_bpm)| {
+                let days_since = last
+                    .as_deref()
+                    .and_then(|s| chrono::NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok())
+                    .map(|d| (today - d).num_days());
+                let gap_bpm = match (target, max_bpm) {
+                    (Some(t), Some(m)) if m < t => Some(t - m),
+                    (Some(t), None) if t > 0 => Some(t), // 从没记过速度，全差值
+                    _ => None,
+                };
+                PracticeSuggestion { score_id, title, days_since, gap_bpm }
+            })
+            .collect();
+        // 排序键：天数降序（从未练过视为最大）→ gap 升序（无 gap 排后）→ 标题
+        out.sort_by(|a, b| {
+            b.days_since
+                .unwrap_or(i64::MAX)
+                .cmp(&a.days_since.unwrap_or(i64::MAX))
+                .then_with(|| a.gap_bpm.unwrap_or(i64::MAX).cmp(&b.gap_bpm.unwrap_or(i64::MAX)))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
     // ---- 歌单 ----
 
     pub fn create_playlist(&self, name: &str) -> Result<Playlist, rusqlite::Error> {
@@ -728,7 +1051,8 @@ impl Db {
         let conn = self.0.lock().unwrap();
         conn.query_row(
             "SELECT speed, volume, loop_enabled, layout, scale, ab_start, ab_end,
-                    metronome_enabled, metronome_volume, count_in_enabled, target_bpm
+                    metronome_enabled, metronome_volume, count_in_enabled, target_bpm,
+                    ladder_enabled, ladder_step
              FROM practice_state WHERE score_id = ?1",
             params![score_id],
             |row| {
@@ -744,6 +1068,8 @@ impl Db {
                     metronome_volume: row.get(8)?,
                     count_in_enabled: row.get::<_, i64>(9)? != 0,
                     target_bpm: row.get(10)?,
+                    ladder_enabled: row.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
+                    ladder_step: row.get::<_, Option<i64>>(12)?.unwrap_or(2),
                 })
             },
         )
@@ -759,13 +1085,14 @@ impl Db {
         conn.execute(
             "INSERT INTO practice_state
                 (score_id, speed, volume, loop_enabled, layout, scale, ab_start, ab_end,
-                 metronome_enabled, metronome_volume, count_in_enabled, target_bpm, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 metronome_enabled, metronome_volume, count_in_enabled, target_bpm,
+                 ladder_enabled, ladder_step, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(score_id) DO UPDATE SET
                 speed = ?2, volume = ?3, loop_enabled = ?4, layout = ?5,
                 scale = ?6, ab_start = ?7, ab_end = ?8,
                 metronome_enabled = ?9, metronome_volume = ?10, count_in_enabled = ?11,
-                target_bpm = ?12, updated_at = ?13",
+                target_bpm = ?12, ladder_enabled = ?13, ladder_step = ?14, updated_at = ?15",
             params![
                 score_id,
                 p.speed,
@@ -779,6 +1106,8 @@ impl Db {
                 p.metronome_volume,
                 p.count_in_enabled as i64,
                 p.target_bpm,
+                p.ladder_enabled as i64,
+                p.ladder_step,
                 now()
             ],
         )?;
@@ -825,6 +1154,7 @@ mod tests {
             tags: Vec::new(),
             reference_url: None,
             has_edits: false,
+            content_hash: None,
             original_path: None,
             musicxml_path: None,
             cover_path: None,
@@ -902,6 +1232,57 @@ mod tests {
     }
 
     #[test]
+    fn test_content_hash_dedup_and_batch_update() {
+        let db = test_db("dedup");
+        let mut s = score("s1", "A", "ready");
+        s.content_hash = Some("h1".into());
+        s.tags = vec!["旧".into()];
+        db.insert_score(&s).unwrap();
+        db.insert_score(&score("s2", "B", "imported")).unwrap();
+
+        // 哈希查找命中 / 未命中
+        assert_eq!(
+            db.find_score_by_hash("h1").unwrap().unwrap().id,
+            "s1"
+        );
+        assert!(db.find_score_by_hash("nope").unwrap().is_none());
+
+        // 回填：s2 的 hash 为空
+        assert_eq!(db.scores_missing_hash().unwrap().len(), 1);
+        db.set_content_hash("s2", "h2").unwrap();
+        assert!(db.scores_missing_hash().unwrap().is_empty());
+
+        // 覆盖替换：保 id 复位识别状态
+        db.replace_score_original("s1", "/tmp/n.pdf", "pdf", "imported", None, None, 3, "h3")
+            .unwrap();
+        let got = db.get_score("s1").unwrap().unwrap();
+        assert_eq!(got.status, "imported");
+        assert_eq!(got.content_hash.as_deref(), Some("h3"));
+        assert_eq!(got.title, "A"); // 元数据保留
+
+        // 批量更新：乐器 + 加标签 + 移除标签
+        db.batch_update_scores(
+            &["s1".into(), "s2".into()],
+            None,
+            Some("guitar"),
+            &["练习".into(), "难点".into()],
+            &["旧".into()],
+        )
+        .unwrap();
+        let g1 = db.get_score("s1").unwrap().unwrap();
+        let g2 = db.get_score("s2").unwrap().unwrap();
+        assert_eq!(g1.instrument, "guitar");
+        assert!(g1.tags.contains(&"练习".to_string()));
+        assert!(!g1.tags.contains(&"旧".to_string()));
+        assert_eq!(g2.instrument, "guitar");
+
+        // 统一标题
+        db.batch_update_scores(&["s1".into()], Some("合集"), None, &[], &[])
+            .unwrap();
+        assert_eq!(db.get_score("s1").unwrap().unwrap().title, "合集");
+    }
+
+    #[test]
     fn test_reference_url_and_has_edits() {
         let db = test_db("meta");
         db.insert_score(&score("s1", "Test", "ready")).unwrap();
@@ -948,6 +1329,8 @@ mod tests {
                 metronome_volume: 1.5,
                 count_in_enabled: false,
                 target_bpm: Some(92),
+                ladder_enabled: true,
+                ladder_step: 4,
             },
         )
         .unwrap();
@@ -956,9 +1339,11 @@ mod tests {
         assert_eq!(stats[0].max_bpm, 84);
         assert_eq!(stats[0].target_bpm, Some(92));
 
-        // 目标速度读回
+        // 目标速度读回（含爬梯字段往返）
         let ps = db.get_practice_state("s1").unwrap().unwrap();
         assert_eq!(ps.target_bpm, Some(92));
+        assert!(ps.ladder_enabled);
+        assert_eq!(ps.ladder_step, 4);
 
         // 分段目标
         let seg = AbSegment {
@@ -973,5 +1358,84 @@ mod tests {
         db.set_ab_segment_target("seg1", Some(88)).unwrap();
         let segs = db.list_ab_segments("s1").unwrap();
         assert_eq!(segs[0].target_bpm, Some(88));
+    }
+
+    /// 往 practice_log 里造一条指定日期的记录（add_practice_log 只会写 now()）
+    fn log_at(db: &Db, score_id: &str, days_ago: i64, seconds: i64, bpm: Option<i64>) {
+        let played = (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339();
+        db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO practice_log (id, score_id, played_at, seconds, bpm) VALUES (?1,?2,?3,?4,?5)",
+                params![uuid::Uuid::new_v4().to_string(), score_id, played, seconds, bpm],
+            )
+            .unwrap();
+    }
+
+    /// streak：连续达标天数；今天没练满不算断（从昨天数），昨天断了就是 0
+    #[test]
+    fn test_practice_streak() {
+        let db = test_db("streak");
+        db.insert_score(&score("s1", "A", "ready")).unwrap();
+        // 目标 600s/天：昨天+前天达标，今天 0 → streak = 2
+        log_at(&db, "s1", 1, 700, None);
+        log_at(&db, "s1", 2, 700, None);
+        log_at(&db, "s1", 4, 700, None); // 4 天前达标但 3 天前断了
+        assert_eq!(db.practice_streak(600).unwrap(), 2);
+        // 今天练满 → 3
+        log_at(&db, "s1", 0, 700, None);
+        assert_eq!(db.practice_streak(600).unwrap(), 3);
+        // 提高目标到 2000 → 今天/昨天都不达标 → 0
+        assert_eq!(db.practice_streak(2000).unwrap(), 0);
+        // 目标 0 → 练过就算达标
+        assert_eq!(db.practice_streak(0).unwrap(), 3);
+        // 空库 → 0
+        let db2 = test_db("streak2");
+        assert_eq!(db2.practice_streak(600).unwrap(), 0);
+    }
+
+    /// 推荐排序：从未练过 > 最久没练；同天距目标 BPM 最近优先；非 ready 不推荐
+    #[test]
+    fn test_practice_suggestions() {
+        let db = test_db("suggest");
+        db.insert_score(&score("s1", "从没练过", "ready")).unwrap();
+        db.insert_score(&score("s2", "五天前-差距大", "ready")).unwrap();
+        db.insert_score(&score("s3", "五天前-差距小", "ready")).unwrap();
+        db.insert_score(&score("s4", "未识别", "imported")).unwrap();
+        db.insert_score(&score("s5", "今天练过", "ready")).unwrap();
+        log_at(&db, "s2", 5, 60, Some(100));
+        log_at(&db, "s3", 5, 60, Some(115));
+        log_at(&db, "s5", 0, 60, None);
+        for (id, target) in [("s2", 120i64), ("s3", 120)] {
+            db.set_practice_state(
+                id,
+                &PracticeState {
+                    speed: 1.0, volume: 1.0, loop_enabled: false, layout: "page".into(),
+                    scale: 1.0, ab_start: None, ab_end: None, metronome_enabled: false,
+                    metronome_volume: 1.5, count_in_enabled: false, target_bpm: Some(target),
+                    ladder_enabled: false, ladder_step: 2,
+                },
+            )
+            .unwrap();
+        }
+
+        let sg = db.practice_suggestions(3).unwrap();
+        assert_eq!(sg.len(), 3);
+        assert_eq!(sg[0].score_id, "s1");          // 从未练过最先
+        assert_eq!(sg[0].days_since, None);
+        assert_eq!(sg[1].score_id, "s3");          // 同 5 天：gap 5 < 20 在前
+        assert_eq!(sg[1].gap_bpm, Some(5));
+        assert_eq!(sg[2].score_id, "s2");
+        assert_eq!(sg[2].gap_bpm, Some(20));
+        assert!(!sg.iter().any(|s| s.score_id == "s4")); // 非 ready 排除
+
+        // goals 总览：默认目标 15min；今日 60s 未达标；streak 0
+        let g = db.practice_goals().unwrap();
+        assert_eq!(g.goal_min, 15);
+        assert_eq!(g.today_seconds, 60);
+        assert_eq!(g.streak, 0);
+        db.set_setting("practice_goal_min", "0").unwrap();
+        assert_eq!(db.practice_goals().unwrap().streak, 1); // s5 今天练过 → 达标
     }
 }

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlphaTabApi, LayoutMode, midi, model } from "@coderline/alphatab";
+import { AlphaTabApi, LayoutMode, midi, model, synth } from "@coderline/alphatab";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, events, readAssetBytes, type MidiNoteEvent, type PracticeState, type Score } from "../lib/tauri";
+import { api, events, readAssetBytes, type BarMark, type MidiNoteEvent, type PracticeState, type ReviewDiff, type ReviewOutcome, type Score } from "../lib/tauri";
 import { analyzeSheetLayout, type SheetSystem } from "../lib/sheet-layout";
 import { parseScoreDocument } from "../lib/musicxml";
 import {
@@ -22,6 +22,7 @@ import {
   type JournalEntry,
   type NoteTarget,
 } from "../lib/score-edit";
+import { applyExpectedPitch, applyReviewDiff } from "../lib/review-apply";
 import {
   CLUSTER_WINDOW_MS,
   FollowAligner,
@@ -29,10 +30,14 @@ import {
   type FollowScope,
   type FollowStatus,
 } from "../lib/score-follow";
+import { WaitGate } from "../lib/wait-gate";
+import { encodeWav } from "../lib/wav-encode";
+import { wavToMp3 } from "../lib/mp3-encode";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
 import ScoreViewer, { type FollowMode } from "../components/ScoreViewer";
+import OriginalSyncPanel from "../components/OriginalSyncPanel";
 import PlayerBar from "../components/PlayerBar";
 import ConfirmDialog from "../components/ConfirmDialog";
 import {
@@ -54,9 +59,38 @@ interface TrackInfo {
   muted: boolean;
 }
 
+/// 把练习状态里的音频相关项落到播放器（音量/速度/节拍器/预备拍）。
+/// 练习状态是异步取回的：scoreLoaded 那一刻拿到的可能只是 React Query 缓存里的旧值，
+/// 之后 refetch 回来要再落一次，否则「界面显示 / 实际听到 / 库里存的」三者对不上
+/// （表现：滑杆显示一个值，实际是满音量）。
+function applyAudioSettings(api: AlphaTabApi, p: PracticeState) {
+  const player = api.player;
+  if (!player) return;
+  try {
+    player.playbackSpeed = p.speed;
+    player.masterVolume = p.volume;
+    // 节拍器/预备拍：alphaTab 用「音量 0 = 关」表达开关
+    const metro = p.metronomeVolume ?? 1.5;
+    player.metronomeVolume = p.metronomeEnabled ? metro : 0;
+    player.countInVolume = p.countInEnabled ? metro : 0;
+  } catch {
+    // 状态恢复失败不阻断播放
+  }
+}
+
 const INSTRUMENT_LABEL: Record<string, string> = {
   piano: "钢琴",
   guitar: "吉他",
+  other: "其他",
+};
+
+/// 复核差异类型 → 中文标签（VLM 的 kind 字段值）
+const REVIEW_KIND_LABEL: Record<string, string> = {
+  pitch: "音高",
+  duration: "时值",
+  to_rest: "转休止",
+  to_note: "转音符",
+  delete: "多余音符",
   other: "其他",
 };
 
@@ -83,7 +117,10 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const queryClient = useQueryClient();
   const [atApi, setAtApi] = useState<AlphaTabApi | null>(null);
   const [playing, setPlaying] = useState(false);
-  const [position, setPosition] = useState({ currentTimeMs: 0, endTimeMs: 0 });
+  const [position, setPosition] = useState({ currentTimeMs: 0, endTimeMs: 0, currentTick: 0 });
+  /// 播放中的当前小节（masterBar.index，0 起）；对照面板同步高亮用
+  const [currentBar, setCurrentBar] = useState<number | null>(null);
+  const currentBarRef = useRef<number | null>(null);
   const [tracks, setTracks] = useState<TrackInfo[]>([]);
   const [loadKey, setLoadKey] = useState(0); // 重新识别后强制重载
   const scoreModelRef = useRef<model.Score | null>(null);
@@ -138,14 +175,34 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     queryFn: () => api.getPracticeState(scoreId),
   });
   const atApiRef = useRef<AlphaTabApi | null>(null);
+  /// 当前移调（PlayerBar 上报，音频导出跟随）
+  const transposeRef = useRef(0);
+  /// 音频导出渲染进度（null = 未在导出）
+  const [audioPct, setAudioPct] = useState<number | null>(null);
+  const [audioEncoding, setAudioEncoding] = useState(false);
   const practiceRef = useRef<PracticeState | null>(null);
+  /// 已与服务端练习状态对齐过的曲子 id：只对齐一次。
+  /// 不能每次渲染都拿查询数据覆盖 practiceRef —— 查询数据是旧的（React Query 不会
+  /// 因为本地保存而刷新），下一次 schedulePractice 落库时会拿这份旧数据当基底，
+  /// 把刚改的字段（自动爬梯开关、A-B 区间…）悄悄冲回默认值。
+  const practiceSyncedFor = useRef<string | null>(null);
+  if (practice.data && practiceSyncedFor.current !== scoreId) {
+    practiceSyncedFor.current = scoreId;
+    practiceRef.current = practice.data;
+  }
   // 打印导出用:包住 ScoreViewer 以便收集渲染好的谱面 SVG
   const viewerRef = useRef<HTMLDivElement | null>(null);
-  practiceRef.current = practice.data ?? null;
-
   // 跨会话恢复的循环状态也要点亮查看器的位置指示
   useEffect(() => {
     if (practice.data) setLoopActive(practice.data.loopEnabled);
+  }, [practice.data]);
+
+  // 练习状态重新取回后（缓存可能是旧值），把音频相关项重新落到播放器上
+  useEffect(() => {
+    const p = practice.data;
+    const a = atApiRef.current;
+    if (!p || !a) return;
+    applyAudioSettings(a, p);
   }, [practice.data]);
 
   type PracticePatch = Partial<Omit<PracticeState, "abStart" | "abEnd">> & {
@@ -171,6 +228,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         metronomeVolume: 1.5,
         countInEnabled: false,
         targetBpm: null,
+        ladderEnabled: false,
+        ladderStep: 2,
       };
       const draft = practiceDraftRef.current;
       const next: PracticeState = {
@@ -185,6 +244,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
         metronomeVolume: draft.metronomeVolume ?? base.metronomeVolume,
         countInEnabled: draft.countInEnabled ?? base.countInEnabled,
         targetBpm: draft.targetBpm ?? base.targetBpm,
+        ladderEnabled: draft.ladderEnabled ?? base.ladderEnabled,
+        ladderStep: draft.ladderStep ?? base.ladderStep,
       };
       practiceDraftRef.current = {};
       practiceRef.current = next;
@@ -250,6 +311,10 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   const enterNoteEdit = () => {
     const a = atApiRef.current;
     if (!asset.data || !scoreModelRef.current || !a) return;
+    if (reviewJournalRef.current.length > 0) {
+      showToast({ message: t("请先保存或放弃 AI 复核的修改，再进入修正模式") }, 6000);
+      return;
+    }
     const doc = parseScoreDocument(asset.data);
     if (!doc) {
       showToast({ message: t("无法解析 MusicXML,不能进入修正模式") }, 6000);
@@ -332,6 +397,159 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   };
   undoNoteEditRef.current = undoNoteEdit;
 
+  // ---- AI 复核（VLM 对照原图审 OMR 结果）----
+  // 与音符纠错共用 score-edit 通道，但有自己的 EditContext/journal：
+  // 复核面板不开修正模式的点击选择。两条编辑通道互斥——复核有未保存修改时
+  // 不许进修正模式（否则两个 doc 改同一模型，保存会互相覆盖）。
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewRunning, setReviewRunning] = useState(false);
+  const [reviewProgress, setReviewProgress] = useState<{ done: number; total: number; message: string } | null>(null);
+  const [reviewOutcome, setReviewOutcome] = useState<ReviewOutcome | null>(null);
+  const [reviewApplied, setReviewApplied] = useState<Record<number, "ok" | string>>({});
+  const [confirmDiscardReview, setConfirmDiscardReview] = useState(false);
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewJournalCount, setReviewJournalCount] = useState(0);
+  const reviewCtxRef = useRef<EditContext | null>(null);
+  const reviewJournalRef = useRef<JournalEntry[]>([]);
+  const reviewAppliedRef = useRef<Record<number, "ok" | string>>({});
+  const reviewUnlistenRef = useRef<(() => void) | null>(null);
+
+  const markReviewApplied = (i: number, v: "ok" | string) => {
+    reviewAppliedRef.current = { ...reviewAppliedRef.current, [i]: v };
+    setReviewApplied(reviewAppliedRef.current);
+  };
+
+  const rebuildReviewCtx = () => {
+    const cur = reviewCtxRef.current;
+    if (!cur) return null;
+    const next = buildEditContext(cur.doc, cur.score);
+    reviewCtxRef.current = next;
+    return next;
+  };
+
+  const cleanupReview = () => {
+    reviewUnlistenRef.current?.();
+    reviewUnlistenRef.current = null;
+    reviewCtxRef.current = null;
+    reviewJournalRef.current = [];
+    reviewAppliedRef.current = {};
+    setReviewJournalCount(0);
+    setReviewRunning(false);
+    setReviewProgress(null);
+    setReviewOutcome(null);
+    setReviewApplied({});
+  };
+
+  const runReview = async () => {
+    if (noteEditOn) {
+      showToast({ message: t("请先退出修正模式再跑 AI 复核") }, 4000);
+      return;
+    }
+    if (!asset.data || !scoreModelRef.current || !atApi) return;
+    const doc = parseScoreDocument(asset.data);
+    if (!doc) {
+      showToast({ message: t("无法解析 MusicXML，不能复核") }, 6000);
+      return;
+    }
+    reviewCtxRef.current = buildEditContext(doc, scoreModelRef.current);
+    reviewJournalRef.current = [];
+    const xml = new XMLSerializer().serializeToString(doc);
+
+    setReviewOpen(true);
+    setReviewRunning(true);
+    setReviewProgress({ done: 0, total: 0, message: t("准备复核…") });
+    setReviewOutcome(null);
+    setReviewApplied({});
+
+    reviewUnlistenRef.current?.();
+    reviewUnlistenRef.current = await events
+      .onReviewProgress((e) => {
+        if (e.scoreId === scoreId) {
+          setReviewProgress({ done: e.done, total: e.total, message: e.message });
+        }
+      })
+      .then((u) => u)
+      .catch(() => null);
+
+    try {
+      const outcome = await api.reviewOmr(scoreId, xml);
+      setReviewOutcome(outcome);
+      if (outcome.diffs.length === 0 && outcome.warnings.length === 0) {
+        showToast({ message: t("复核完成：未发现差异") });
+      }
+    } catch (e) {
+      showToast({ message: `${t("复核失败")}:${String(e)}` }, 8000);
+      setReviewOutcome({ diffs: [], bars: 0, chunks: 0, barsWithDiffs: 0, warnings: [String(e)] });
+    } finally {
+      setReviewRunning(false);
+      setReviewProgress(null);
+    }
+  };
+
+  const applyDiff = (i: number, diff: ReviewDiff) => {
+    const ctx = reviewCtxRef.current;
+    if (!ctx || !atApi) return;
+    const res = applyReviewDiff(ctx, diff, atApi);
+    if ("error" in res) {
+      markReviewApplied(i, res.error);
+      return;
+    }
+    reviewJournalRef.current.push(...res.entries);
+    // 应用后映射变了（时值/删除都会改 beat 序列），必须重建 ctx 再定位下一条
+    const next = rebuildReviewCtx();
+    // 休止→音符的第二步：按 expected 音名校正默认音高
+    if (next && diff.kind.toLowerCase().includes("note")) {
+      const extra = applyExpectedPitch(next, diff, atApi);
+      if (extra) {
+        reviewJournalRef.current.push(extra);
+        rebuildReviewCtx();
+      }
+    }
+    setReviewJournalCount(reviewJournalRef.current.length);
+    markReviewApplied(i, "ok");
+  };
+
+  const applyAllDiffs = () => {
+    reviewOutcome?.diffs.forEach((d, i) => {
+      if (!reviewAppliedRef.current[i]) applyDiff(i, d);
+    });
+  };
+
+  const tryCloseReview = () => {
+    if (reviewJournalRef.current.length > 0) setConfirmDiscardReview(true);
+    else setReviewOpen(false);
+  };
+
+  const discardReview = () => {
+    setConfirmDiscardReview(false);
+    cleanupReview();
+    setReviewOpen(false);
+    setLoadKey((k) => k + 1); // 内存里的模型/DOM 已被改过，整体重载还原
+  };
+
+  const saveReview = async () => {
+    const ctx = reviewCtxRef.current;
+    if (!ctx || !s) return;
+    setSavingReview(true);
+    try {
+      const res = validateAndSerialize(ctx);
+      if (!res.ok) {
+        showToast({ message: `${t("保存被拦截")}:${res.error}` }, 8000);
+        return;
+      }
+      await api.saveScoreXml(scoreId, res.xml);
+      cleanupReview();
+      setReviewOpen(false);
+      setLoadKey((k) => k + 1);
+      queryClient.invalidateQueries({ queryKey: ["score", scoreId] });
+      showToast({ message: t("复核修改已保存，谱面已刷新") });
+    } catch (e) {
+      showToast({ message: `${t("保存失败")}:${String(e)}` }, 8000);
+    } finally {
+      setSavingReview(false);
+    }
+  };
+
   // 修正模式快捷键:Ctrl/Cmd+Z 撤销,Esc 收起浮层
   useEffect(() => {
     if (!noteEditOn) return;
@@ -377,7 +595,21 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
   };
 
+  const openMarkForBar = (bar: number) => {
+    const existing = marks.data?.find((m) => m.barIndex === bar);
+    setMarkEdit({
+      bar,
+      kind: existing?.kind ?? "hard",
+      text: existing?.text ?? "",
+      id: existing?.id,
+    });
+  };
+
   const onNoteMouseDown = (note: model.Note) => {
+    if (marksOpen) {
+      openMarkForBar(note.beat.voice.bar.index);
+      return;
+    }
     if (!noteEditOn || !noteEditCtx) return;
     const target = resolveNote(noteEditCtx, note);
     if (!target) {
@@ -387,6 +619,11 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     setNoteTarget(target);
   };
   const onBeatMouseDown = (beat: model.Beat) => {
+    // 批注模式：点小节 → 开标记编辑（与音符修正互斥，按钮上已挡）
+    if (marksOpen) {
+      openMarkForBar(beat.voice.bar.index);
+      return;
+    }
     if (!noteEditOn || !noteEditCtx) return;
     // 音符点击走 onNoteMouseDown;这里只接休止/空拍(休止转音符)
     if (beat.notes.length > 0) return;
@@ -421,6 +658,168 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     return steps.length;
   };
 
+  // ── 等我弹（wait mode）：播放到小节边界暂停，弹出该小节 ≥N 个正确音才继续。
+  // 节奏型门控（不依赖内容匹配的逐拍精确判定），超时给「继续等/降速/跳过」，绝不死锁。
+  const [waitOn, setWaitOn] = useState(false);
+  const waitOnRef = useRef(false);
+  waitOnRef.current = waitOn;
+  const waitGateRef = useRef(new WaitGate());
+  const [waitPhase, setWaitPhase] = useState<"armed" | "timeout" | null>(null);
+  const [waitProgress, setWaitProgress] = useState<{ got: number; need: number } | null>(null);
+  const waitTimerRef = useRef<number | undefined>(undefined);
+  const WAIT_TIMEOUT_MS = 20000;
+
+  /// 小节号 → 该小节（全谱表）的音高集合；空集合的小节不设门
+  const barPitchSet = (barIdx: number): Set<number> => {
+    const sc = scoreModelRef.current;
+    const set = new Set<number>();
+    if (!sc) return set;
+    for (const track of sc.tracks) {
+      for (const staff of track.staves) {
+        const bar = staff.bars[barIdx];
+        if (!bar) continue;
+        for (const v of bar.voices) {
+          for (const b of v.beats) {
+            for (const n of b.notes) set.add(n.realValue);
+          }
+        }
+      }
+    }
+    return set;
+  };
+
+  const clearWaitTimer = () => {
+    if (waitTimerRef.current !== undefined) {
+      window.clearTimeout(waitTimerRef.current);
+      waitTimerRef.current = undefined;
+    }
+  };
+
+  const clearWaitGate = () => {
+    clearWaitTimer();
+    waitGateRef.current.clear();
+    setWaitPhase(null);
+    setWaitProgress(null);
+  };
+
+  /// 播放到新小节：设门并暂停（空小节不设门，直接过）
+  const armWaitGate = (barIdx: number) => {
+    if (!waitGateRef.current.arm(barIdx, barPitchSet(barIdx))) return;
+    setWaitPhase("armed");
+    setWaitProgress({ got: 0, need: waitGateRef.current.need });
+    atApiRef.current?.pause();
+    clearWaitTimer();
+    waitTimerRef.current = window.setTimeout(() => setWaitPhase("timeout"), WAIT_TIMEOUT_MS);
+  };
+
+  /// 解锁：清门 + 恢复播放
+  const waitUnlock = () => {
+    clearWaitGate();
+    atApiRef.current?.playPause();
+  };
+
+  /// 门内命中：聚簇音高 ∩ 小节音集合
+  const feedWaitGate = (pitches: number[]): boolean => {
+    const gate = waitGateRef.current;
+    if (!gate.armed) return false;
+    const r = gate.feed(pitches);
+    setWaitProgress({ got: gate.got, need: gate.need });
+    if (r === "unlocked") waitUnlock();
+    return true; // 门开着就不喂对齐器（免得跟随光标先跑）
+  };
+
+  // 用户在门开着时手动恢复播放 → 门自动失效（不等了直接过）
+  useEffect(() => {
+    if (playing && waitGateRef.current.armed) clearWaitGate();
+  }, [playing]);
+
+  /// 超时面板的动作：wait=继续等（重置计时），resume=跳过/降速后恢复
+  const onWaitAction = (a: "wait" | "resume") => {
+    if (a === "wait") {
+      setWaitPhase("armed");
+      clearWaitTimer();
+      waitTimerRef.current = window.setTimeout(() => setWaitPhase("timeout"), WAIT_TIMEOUT_MS);
+    } else {
+      waitUnlock();
+    }
+  };
+
+  const stopWaitMode = () => {
+    setWaitOn(false);
+    clearWaitGate();
+  };
+
+  // ---- 小节批注 / 难点标记 ----
+  // 批注面板开着时点谱面小节 → 编辑该小节的标记；谱面上有标记的小节贴金标。
+  const [marksOpen, setMarksOpen] = useState(false);
+  const [markEdit, setMarkEdit] = useState<{
+    bar: number;
+    kind: BarMark["kind"];
+    text: string;
+    id?: string;
+  } | null>(null);
+  const marks = useQuery({
+    queryKey: ["marks", scoreId],
+    queryFn: () => api.list_marks(scoreId),
+  });
+  /// 「只练标记段」→ PlayerBar 应用 A-B 循环（seq 递增触发）
+  const [abRequest, setAbRequest] = useState<{ startTick: number; endTick: number; seq: number } | null>(null);
+
+  const saveMark = async () => {
+    if (!markEdit) return;
+    try {
+      await api.set_mark(scoreId, markEdit.bar, markEdit.kind, markEdit.text);
+      queryClient.invalidateQueries({ queryKey: ["marks", scoreId] });
+      queryClient.invalidateQueries({ queryKey: ["marksAll"] });
+      setMarkEdit(null);
+    } catch (e) {
+      showToast({ message: String(e) }, 6000);
+    }
+  };
+  const removeMark = async (id: string) => {
+    try {
+      await api.delete_mark(id);
+      queryClient.invalidateQueries({ queryKey: ["marks", scoreId] });
+      queryClient.invalidateQueries({ queryKey: ["marksAll"] });
+      setMarkEdit(null);
+    } catch (e) {
+      showToast({ message: String(e) }, 6000);
+    }
+  };
+  /// 跳到某小节（tickCache 拿小节起始 tick）
+  const seekToBar = (barIdx: number) => {
+    const a = atApiRef.current;
+    const mb = scoreModelRef.current?.masterBars[barIdx];
+    if (!a?.player || !mb) return;
+    try {
+      const start = a.tickCache?.getMasterBar(mb)?.start;
+      if (start != null) a.player.tickPosition = start;
+    } catch {
+      // tickCache 未就绪不跳
+    }
+  };
+  /// 只练标记段落：A-B 循环 = 最早~最晚标记小节
+  const practiceMarkedBars = () => {
+    const bars = marks.data ?? [];
+    if (bars.length === 0) {
+      showToast({ message: t("还没有标记——先点谱面小节打标") }, 4000);
+      return;
+    }
+    const a = atApiRef.current;
+    const sc = scoreModelRef.current;
+    if (!a?.tickCache || !sc) return;
+    const lo = Math.min(...bars.map((m) => m.barIndex));
+    const hi = Math.max(...bars.map((m) => m.barIndex));
+    try {
+      const start = a.tickCache.getMasterBar(sc.masterBars[lo]).start;
+      const end = a.tickCache.getMasterBar(sc.masterBars[hi]).end;
+      setAbRequest({ startTick: start, endTick: end, seq: Date.now() });
+      showToast({ message: t("已循环标记段：第 {a}–{b} 小节", { a: String(lo + 1), b: String(hi + 1) }) }, 4000);
+    } catch {
+      showToast({ message: t("小节刻度未就绪") }, 4000);
+    }
+  };
+
   const flushMidiCluster = () => {
     if (midiClusterTimerRef.current !== undefined) {
       window.clearTimeout(midiClusterTimerRef.current);
@@ -428,6 +827,8 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
     const cluster = midiClusterRef.current;
     midiClusterRef.current = null;
+    // 等我弹的门先吃聚簇
+    if (cluster && feedWaitGate(cluster.pitches)) return;
     const aligner = followAlignerRef.current;
     if (!cluster || !aligner) return;
     aligner.feed(cluster.pitches);
@@ -454,23 +855,9 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
   };
 
-  const toggleFollow = async () => {
-    if (followOn) {
-      setFollowOn(false);
-      followUnlistenRef.current?.();
-      followUnlistenRef.current = null;
-      followAlignerRef.current = null;
-      setFollowBeat(null);
-      setFollowStatus({ state: "idle", bar: null });
-      api.stopMidiListener().catch(() => {});
-      return;
-    }
-    if (!scoreModelRef.current || !isPlayable) return;
-    const count = buildFollowAligner(scoreModelRef.current, followScope, followStrict);
-    if (count === 0) {
-      showToast({ message: t("这首谱没有可跟随的音符") }, 6000);
-      return;
-    }
+  /// MIDI 监听 + 事件订阅（跟随与等我弹共用；已订阅则幂等返回 true）
+  const ensureMidiListener = async (): Promise<boolean> => {
+    if (followUnlistenRef.current) return true;
     let device = midiDevice;
     if (!device) {
       const ports = await api.listMidiInputs().catch(() => [] as string[]);
@@ -479,13 +866,13 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     }
     if (!device) {
       showToast({ message: t("没有找到 MIDI 输入设备——请确认键盘已连接或配对") }, 6000);
-      return;
+      return false;
     }
     try {
       await api.startMidiListener(device);
     } catch (e) {
       showToast({ message: String(e) }, 6000);
-      return;
+      return false;
     }
     localStorage.setItem(MIDI_DEVICE_KEY, device);
     const unNote = await events.onMidiNote(onMidiNote);
@@ -496,7 +883,44 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
       unNote();
       unStatus();
     };
+    return true;
+  };
+
+  const releaseMidiListener = () => {
+    followUnlistenRef.current?.();
+    followUnlistenRef.current = null;
+    api.stopMidiListener().catch(() => {});
+  };
+
+  const toggleFollow = async () => {
+    if (followOn) {
+      setFollowOn(false);
+      followAlignerRef.current = null;
+      setFollowBeat(null);
+      setFollowStatus({ state: "idle", bar: null });
+      if (!waitOnRef.current) releaseMidiListener();
+      return;
+    }
+    if (!scoreModelRef.current || !isPlayable) return;
+    const count = buildFollowAligner(scoreModelRef.current, followScope, followStrict);
+    if (count === 0) {
+      showToast({ message: t("这首谱没有可跟随的音符") }, 6000);
+      return;
+    }
+    if (!(await ensureMidiListener())) return;
     setFollowOn(true);
+  };
+
+  const toggleWait = async () => {
+    if (waitOn) {
+      stopWaitMode();
+      if (!followOn) releaseMidiListener();
+      return;
+    }
+    if (!scoreModelRef.current || !isPlayable) return;
+    if (!(await ensureMidiListener())) return;
+    setWaitOn(true);
+    showToast({ message: t("等我弹已开：播放到每小节会停下，弹对再继续") }, 5000);
   };
 
   const changeFollowScope = (scope: FollowScope) => {
@@ -533,6 +957,7 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     () => () => {
       followUnlistenRef.current?.();
       if (midiClusterTimerRef.current !== undefined) window.clearTimeout(midiClusterTimerRef.current);
+      if (waitTimerRef.current !== undefined) window.clearTimeout(waitTimerRef.current);
       api.stopMidiListener().catch(() => {});
     },
     [],
@@ -592,6 +1017,83 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
     const target = await api.pickSavePath(`${safeName(s?.title ?? "score")}.mid`, "mid");
     if (target) {
       await api.writeExportBytes(target, bytes);
+    }
+  };
+
+  /// 导出 WAV/MP3：alphaTab exportAudio 分块渲染 → 拼接 → 16-bit PCM WAV
+  /// （MP3 再走 ffmpeg.wasm libmp3lame）。
+  /// 跟随当前移调 / 音量 / 节拍器 / 静音 / A-B 段设置；播放器自身速度不参与离线渲染（导出为原速）。
+  const exportAudio = async (format: "wav" | "mp3") => {
+    const a = atApiRef.current;
+    const player = a?.player;
+    if (!a || !player || audioPct !== null || audioEncoding) return;
+    a.pause();
+    setAudioPct(0);
+    try {
+      const opts = new synth.AudioExportOptions();
+      opts.sampleRate = 44100;
+      opts.masterVolume = player.masterVolume;
+      opts.metronomeVolume = player.metronomeVolume;
+      if (player.playbackRange) opts.playbackRange = player.playbackRange;
+      const semis = transposeRef.current;
+      if (semis !== 0) {
+        const map = new Map<number, number>();
+        for (const { track } of tracks) {
+          const ch = track.playbackInfo.primaryChannel;
+          if (ch != null && ch !== 9) map.set(track.index, semis);
+        }
+        opts.trackTranspositionPitches = map;
+      }
+      const vols = new Map<number, number>();
+      for (const { track, muted } of tracks) if (muted) vols.set(track.index, 0);
+      if (vols.size > 0) opts.trackVolume = vols;
+
+      const exporter = await a.exportAudio(opts);
+      const chunks: Float32Array[] = [];
+      let total = 0;
+      let endMs = 0;
+      for (;;) {
+        const c = await exporter.render(1000);
+        if (!c) break;
+        chunks.push(c.samples);
+        total += c.samples.length;
+        endMs = c.endTime;
+        setAudioPct(Math.min(99, Math.round((c.currentTime / Math.max(1, c.endTime)) * 100)));
+      }
+      exporter.destroy();
+      if (total === 0) {
+        showToast({ message: t("音频导出失败：没有渲染出任何采样") });
+        return;
+      }
+      const samples = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        samples.set(c, off);
+        off += c.length;
+      }
+      const wav = encodeWav(samples, opts.sampleRate);
+      let bytes: Uint8Array = wav;
+      if (format === "mp3") {
+        setAudioEncoding(true);
+        try {
+          bytes = await wavToMp3(wav, (r) =>
+            setAudioPct(Math.min(99, Math.round(r * 100))),
+          );
+        } finally {
+          setAudioEncoding(false);
+        }
+      }
+      const target = await api.pickSavePath(`${safeName(s?.title ?? "score")}.${format}`, format);
+      if (target) {
+        await api.writeExportBytes(target, bytes);
+        showToast({
+          message: t("音频已导出") + ` · ${(endMs / 1000).toFixed(1)}s → ${target.split("/").pop()}`,
+        });
+      }
+    } catch (e) {
+      showToast({ message: t("音频导出失败") + `：${e instanceof Error ? e.message : e}` });
+    } finally {
+      setAudioPct(null);
     }
   };
 
@@ -804,7 +1306,6 @@ ${body}
   // 原图对照（pdf/png 源；多页合并曲谱支持翻页）
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [pageIndex, setPageIndex] = useState(0);
   const [logText, setLogText] = useState<string | null>(null);
   const [showLog, setShowLog] = useState(false);
 
@@ -887,10 +1388,7 @@ ${body}
     };
   }, [playing, isPlayable, scoreId]);
   const pages = s?.pages ?? [];
-  const originalAssetPath =
-    pages.length > 0
-      ? (pages[Math.min(pageIndex, pages.length - 1)] ?? null)
-      : (s?.originalPath ?? null);
+  const originalAssetPath = pages[0] ?? s?.originalPath ?? null;
   useEffect(() => {
     if (!originalAssetPath || !["png", "jpg", "pdf"].includes(s?.sourceType ?? "")) return;
     let url: string | null = null;
@@ -1148,9 +1646,50 @@ ${body}
               {noteEditOn ? t("退出修正") : t("修正音符")}
             </button>
           )}
+          {canNoteEdit && s?.originalPath && (
+            <button
+              onClick={() => (reviewOpen ? setReviewOpen(false) : setReviewOpen(true))}
+              disabled={noteEditOn || reviewRunning}
+              aria-pressed={reviewOpen}
+              title={t("让 AI 对照原图复核识别结果")}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm disabled:opacity-50 ${
+                reviewOpen
+                  ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                  : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+              }`}
+            >
+              {t("AI 复核")}
+              {reviewRunning ? "…" : reviewJournalCount > 0 ? " •" : ""}
+            </button>
+          )}
+          {isPlayable && (
+            <button
+              onClick={() => {
+                if (noteEditOn) {
+                  showToast({ message: t("请先退出修正模式再批注") }, 4000);
+                  return;
+                }
+                setMarksOpen((v) => !v);
+                setMarkEdit(null);
+              }}
+              aria-pressed={marksOpen}
+              title={t("小节批注：点谱面打标记（难点/备注/目标）")}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-sm ${
+                marksOpen
+                  ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                  : "border-hair-strong text-bind/80 hover:bg-paper-dim"
+              }`}
+            >
+              {t("批注")}
+              {(marks.data?.length ?? 0) > 0 ? ` ${marks.data!.length}` : ""}
+            </button>
+          )}
           {isPlayable && (
             <ExportMenu
               onMidi={() => exportMidi()}
+              onAudio={exportAudio}
+              audioPct={audioPct}
+              audioEncoding={audioEncoding}
               onSource={() => exportSource()}
               sourceLabel={
                 s?.sourceType === "gp"
@@ -1196,6 +1735,7 @@ ${body}
               key={`${assetPath}-${loadKey}`}
               data={asset.data}
               night={night}
+              markedBars={marks.data}
               loopActive={loopActive}
               follow={follow}
               followBeat={followOn ? followBeat : null}
@@ -1217,8 +1757,7 @@ ${body}
                   const a = atApiRef.current;
                   if (a?.player && p) {
                     try {
-                      a.player.playbackSpeed = p.speed;
-                      a.player.masterVolume = p.volume;
+                      applyAudioSettings(a, p);
                       if (p.layout === "horizontal") {
                         a.settings.display.layoutMode = LayoutMode.Horizontal;
                         a.updateSettings();
@@ -1241,9 +1780,33 @@ ${body}
                   }
                 },
                 onPlayerState: setPlaying,
-                onPosition: (currentTimeMs, endTimeMs) => setPosition({ currentTimeMs, endTimeMs }),
+                onPosition: (currentTimeMs, endTimeMs, currentTick) => {
+                  setPosition({ currentTimeMs, endTimeMs, currentTick });
+                  // tick → 当前小节（tickCache 处理重复/跳转）；只在小节变化时 setState
+                  const a = atApiRef.current;
+                  const sc = scoreModelRef.current;
+                  if (!a || !sc) return;
+                  try {
+                    const hit = a.tickCache?.findBeat(
+                      new Set(sc.tracks.map((_, i) => i)),
+                      currentTick,
+                    );
+                    const bar = hit?.beat?.voice?.bar?.masterBar?.index ?? null;
+                    if (bar !== currentBarRef.current) {
+                      currentBarRef.current = bar;
+                      setCurrentBar(bar);
+                      // 等我弹：小节边界设门 + 暂停（gate 已有值说明还在等，别覆盖）
+                      if (waitOnRef.current && bar != null && !waitGateRef.current.armed) {
+                        armWaitGate(bar);
+                      }
+                    }
+                  } catch {
+                    // tickCache 还没就绪（刚加载/换谱）：保持上次位置
+                  }
+                },
                 onFinished: () => {
                   setPlaying(false);
+                  clearWaitGate();
                   // 连播队列:歌单「连播」进入后,播完自动切下一首
                   const next = useUi.getState().advancePlayQueue();
                   if (next) openScore(next);
@@ -1478,66 +2041,335 @@ ${body}
           </div>
         )}
 
-        {/* 原图对照层 */}
-        {showOriginal && originalUrl && (
-          <div className="max-h-[40%] shrink-0 overflow-auto border-t border-hair bg-paper-dim/70 p-3">
-            <div className="mb-1 flex items-center gap-2 text-xs text-bind/60">
-              <span>{t("原图对照")}</span>
-              {pages.length > 1 && (
-                <span className="flex items-center gap-1">
-                  <button
-                    onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
-                    disabled={pageIndex === 0}
-                    aria-label={t("上一页")}
-                    className="rounded border border-hair-strong px-1.5 py-0.5 disabled:opacity-40"
-                  >
-                    <IconCaretLeft size={11} />
-                  </button>
-                  <span>
-                    {t("第 {a} / {b} 页", {
-                      a: Math.min(pageIndex, pages.length - 1) + 1,
-                      b: pages.length,
-                    })}
+        {/* AI 复核面板：右侧浮层，列出差异并逐条应用到 score-edit 通道 */}
+        {reviewOpen && (
+          <div className="pointer-events-none absolute inset-y-0 right-2 top-2 z-30 flex w-80 max-w-[45%]">
+            <div className="pointer-events-auto flex max-h-[calc(100%-16px)] w-full flex-col self-start overflow-hidden rounded-xl border border-hair bg-paper-bright/95 shadow-lg">
+              <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
+                <span className="text-xs font-semibold text-bind">{t("AI 复核")}</span>
+                {reviewProgress && reviewProgress.total > 0 && (
+                  <span className="text-[11px] text-bind/60">
+                    {reviewProgress.done}/{reviewProgress.total}
                   </span>
+                )}
+                <span className="flex-1" />
+                {!reviewRunning && (
                   <button
-                    onClick={() => setPageIndex((p) => Math.min(pages.length - 1, p + 1))}
-                    disabled={pageIndex >= pages.length - 1}
-                    aria-label={t("下一页")}
-                    className="rounded border border-hair-strong px-1.5 py-0.5 disabled:opacity-40"
+                    onClick={runReview}
+                    className="rounded-md border border-hair-strong px-2 py-0.5 text-[11px] text-bind/70 hover:bg-paper-dim"
                   >
-                    <IconCaretRight size={11} />
+                    {reviewOutcome ? t("重新复核") : t("开始复核")}
                   </button>
-                </span>
+                )}
+                <button
+                  onClick={tryCloseReview}
+                  aria-label={t("关闭")}
+                  className="rounded-md px-1 py-0.5 text-bind/60 hover:bg-paper-dim"
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
+                {reviewRunning && (
+                  <div className="py-3 text-xs text-bind/60">
+                    <div className="mb-1.5 h-1 overflow-hidden rounded-full bg-paper-dim">
+                      <div
+                        className="h-full bg-ink/70 transition-all"
+                        style={{
+                          width: `${
+                            reviewProgress && reviewProgress.total > 0
+                              ? (reviewProgress.done / reviewProgress.total) * 100
+                              : 4
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    {reviewProgress?.message ?? t("复核中…")}
+                  </div>
+                )}
+
+                {reviewOutcome && !reviewRunning && (
+                  <>
+                    <div className="mb-2 text-[11px] text-bind/60">
+                      {reviewOutcome.diffs.length > 0
+                        ? t("共 {n} 处差异（覆盖 {b} 个小节，{c} 个图块）", {
+                            n: String(reviewOutcome.diffs.length),
+                            b: String(reviewOutcome.barsWithDiffs),
+                            c: String(reviewOutcome.chunks),
+                          })
+                        : t("未发现差异（覆盖 {b} 个小节，{c} 个图块）", {
+                            b: String(reviewOutcome.bars),
+                            c: String(reviewOutcome.chunks),
+                          })}
+                    </div>
+                    {reviewOutcome.diffs.length > 0 && (
+                      <button
+                        onClick={applyAllDiffs}
+                        className="mb-2 w-full rounded-md bg-ink px-2 py-1 text-[11px] font-semibold text-paper hover:bg-ink-bright"
+                      >
+                        {t("全部应用")}
+                      </button>
+                    )}
+                    <ul className="space-y-1.5">
+                      {reviewOutcome.diffs.map((d, i) => {
+                        const state = reviewApplied[i];
+                        const applied = state === "ok";
+                        const failed = !!state && state !== "ok";
+                        return (
+                          <li
+                            key={i}
+                            className={`rounded-lg border px-2 py-1.5 text-[11px] ${
+                              applied
+                                ? "border-ink/30 bg-ink/5"
+                                : failed
+                                  ? "border-spot-fail/40 bg-spot-fail/5"
+                                  : "border-hair bg-paper-dim/40"
+                            }`}
+                          >
+                            <div className="flex items-baseline gap-1.5">
+                              <span className="shrink-0 font-semibold text-bind">
+                                {t("小节 {n}", { n: String(d.bar) })}
+                                {d.staff ? ` · ${t("谱表")} ${d.staff}` : ""}
+                                {d.beat ? ` · #${d.beat}` : ""}
+                              </span>
+                              <span className="rounded bg-paper-dim px-1 text-[10px] text-bind/60">
+                                {t(REVIEW_KIND_LABEL[d.kind] ?? d.kind)}
+                              </span>
+                              <span className="flex-1" />
+                              {!applied && !failed && (
+                                <button
+                                  onClick={() => applyDiff(i, d)}
+                                  className="shrink-0 rounded border border-hair-strong px-1.5 text-bind/70 hover:bg-paper-dim"
+                                >
+                                  {t("应用")}
+                                </button>
+                              )}
+                              {applied && <span className="shrink-0 text-ink/60">{t("已应用")}</span>}
+                            </div>
+                            <div className="mt-0.5 text-bind/75">{d.detail}</div>
+                            {(d.from || d.expected) && (
+                              <div className="mt-0.5 font-mono text-[10px] text-bind/55">
+                                {d.from ?? "?"} → {d.expected ?? "?"}
+                              </div>
+                            )}
+                            {failed && <div className="mt-0.5 text-spot-fail/80">{state}</div>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {reviewOutcome.warnings.length > 0 && (
+                      <details className="mt-2 text-[10px] text-bind/50">
+                        <summary className="cursor-pointer">
+                          {t("{n} 条提示", { n: String(reviewOutcome.warnings.length) })}
+                        </summary>
+                        <ul className="mt-1 list-inside list-disc space-y-0.5">
+                          {reviewOutcome.warnings.map((w, i) => (
+                            <li key={i}>{w}</li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </>
+                )}
+
+                {!reviewRunning && !reviewOutcome && (
+                  <div className="py-3 text-xs leading-relaxed text-bind/60">
+                    {t("让 AI 对照原始扫描图逐小节复核识别结果，产出差异建议，确认后逐条应用到谱面。需要先配置 VLM 接口（与 AI 六线谱识别共用设置）。")}
+                  </div>
+                )}
+              </div>
+
+              {reviewJournalCount > 0 && (
+                <div className="flex items-center gap-1.5 border-t border-hair px-3 py-2">
+                  <span className="text-[11px] text-bind/60">
+                    {t("已应用 {n} 处", { n: String(reviewJournalCount) })}
+                  </span>
+                  <span className="flex-1" />
+                  <button
+                    onClick={saveReview}
+                    disabled={savingReview}
+                    className="rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-paper hover:bg-ink-bright disabled:opacity-50"
+                  >
+                    {savingReview ? t("保存中…") : t("保存修改")}
+                  </button>
+                </div>
               )}
-              <span className="flex-1" />
-              <button
-                onClick={() => setInvertScanOverride(!invertScan)}
-                aria-pressed={invertScan}
-                title="反色显示扫描件（夜读时黑纸白墨）"
-                className={`rounded border px-1.5 py-0.5 ${
-                  invertScan
-                    ? "border-ink/60 bg-ink/10 font-semibold text-ink"
-                    : "border-hair-strong text-bind/60 hover:bg-paper-dim"
-                }`}
-              >
-                反色
-              </button>
             </div>
-            {originalAssetPath?.toLowerCase().endsWith(".pdf") ? (
-              // 固定 208px：始终小于对照区最大高（min 窗约 212px），消除 iframe 嵌套双滚条
-              <iframe
-                src={originalUrl}
-                className={`h-52 w-full rounded border border-hair bg-paper-bright ${invertScan ? "scan-invert" : ""}`}
-                title="原图"
-              />
-            ) : (
-              <img
-                src={originalUrl}
-                alt="原图"
-                className={`mx-auto max-w-full ${invertScan ? "scan-invert" : ""}`}
-              />
-            )}
           </div>
+        )}
+
+        {/* 小节批注面板：点谱面打标记（难点/备注/目标），支持只练标记段 */}
+        {marksOpen && (
+          <div className="pointer-events-none absolute inset-y-0 right-2 top-2 z-30 flex w-72 max-w-[42%]">
+            <div className="pointer-events-auto flex max-h-[calc(100%-16px)] w-full flex-col self-start overflow-hidden rounded-xl border border-hair bg-paper-bright/95 shadow-lg">
+              <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
+                <span className="text-xs font-semibold text-bind">{t("批注")}</span>
+                {(marks.data?.length ?? 0) > 0 && (
+                  <span className="text-[11px] text-bind/60">
+                    {t("{n} 条", { n: String(marks.data!.length) })}
+                  </span>
+                )}
+                <span className="flex-1" />
+                <button
+                  onClick={practiceMarkedBars}
+                  className="rounded-md border border-hair-strong px-2 py-0.5 text-[11px] text-bind/70 hover:bg-paper-dim"
+                >
+                  {t("只练标记段")}
+                </button>
+                <button
+                  onClick={() => {
+                    setMarksOpen(false);
+                    setMarkEdit(null);
+                  }}
+                  aria-label={t("关闭")}
+                  className="rounded-md px-1 py-0.5 text-bind/60 hover:bg-paper-dim"
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
+                {markEdit && (
+                  <div className="mb-2 rounded-lg border border-ink/25 bg-ink/5 p-2">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-semibold text-bind">
+                        {t("小节 {n}", { n: String(markEdit.bar + 1) })}
+                      </span>
+                      <select
+                        value={markEdit.kind}
+                        onChange={(e) =>
+                          setMarkEdit({ ...markEdit, kind: e.target.value as BarMark["kind"] })
+                        }
+                        aria-label={t("标记类型")}
+                        className="rounded-md border border-hair-strong bg-paper-bright px-1.5 py-0.5 text-xs text-bind outline-none focus:border-ink"
+                      >
+                        <option value="hard">{t("难点")}</option>
+                        <option value="note">{t("备注")}</option>
+                        <option value="target">{t("目标")}</option>
+                      </select>
+                    </div>
+                    <input
+                      value={markEdit.text}
+                      onChange={(e) => setMarkEdit({ ...markEdit, text: e.target.value })}
+                      placeholder={t("写点什么（如「左手难点」「这里换弦」）")}
+                      aria-label={t("批注内容")}
+                      className="mt-1.5 w-full rounded-md border border-hair-strong bg-paper-bright px-2 py-1 text-xs text-bind outline-none focus:border-ink"
+                      autoFocus
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void saveMark();
+                      }}
+                    />
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <button
+                        onClick={() => void saveMark()}
+                        className="rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-paper hover:bg-ink-bright"
+                      >
+                        {t("保存")}
+                      </button>
+                      {markEdit.id && (
+                        <button
+                          onClick={() => void removeMark(markEdit.id!)}
+                          className="rounded-md border border-hair-strong px-2.5 py-1 text-[11px] text-spot-fail/80 hover:bg-paper-dim"
+                        >
+                          {t("删除标记")}
+                        </button>
+                      )}
+                      <span className="flex-1" />
+                      <button
+                        onClick={() => setMarkEdit(null)}
+                        className="rounded-md px-2 py-1 text-[11px] text-bind/60 hover:bg-paper-dim"
+                      >
+                        {t("取消")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!markEdit && (
+                  <div className="mb-2 text-[11px] leading-4 text-bind/55">
+                    {t("点谱面任意小节打标记；标过的小节左上角有金标")}
+                  </div>
+                )}
+
+                {(marks.data?.length ?? 0) === 0 && !markEdit ? (
+                  <div className="py-2 text-xs text-bind/50">{t("还没有标记")}</div>
+                ) : (
+                  <ul className="space-y-1">
+                    {(marks.data ?? []).map((m) => (
+                      <li
+                        key={m.id}
+                        className="group flex items-baseline gap-1.5 rounded-lg border border-hair bg-paper-dim/40 px-2 py-1.5 text-[11px]"
+                      >
+                        <button
+                          onClick={() => seekToBar(m.barIndex)}
+                          title={t("跳到该小节")}
+                          className="shrink-0 font-semibold text-bind hover:text-ink hover:underline"
+                        >
+                          {t("小节 {n}", { n: String(m.barIndex + 1) })}
+                        </button>
+                        <span
+                          className={`shrink-0 rounded px-1 text-[10px] ${
+                            m.kind === "hard"
+                              ? "bg-gold/20 text-ink"
+                              : m.kind === "target"
+                                ? "bg-ink/10 text-ink"
+                                : "bg-paper-dim text-bind/60"
+                          }`}
+                        >
+                          {m.kind === "hard" ? t("难点") : m.kind === "target" ? t("目标") : t("备注")}
+                        </span>
+                        <span
+                          className="min-w-0 flex-1 cursor-pointer truncate text-bind/75"
+                          title={m.text}
+                          onClick={() =>
+                            setMarkEdit({ bar: m.barIndex, kind: m.kind, text: m.text, id: m.id })
+                          }
+                        >
+                          {m.text || "—"}
+                        </span>
+                        <button
+                          onClick={() => void removeMark(m.id)}
+                          aria-label={t("删除标记")}
+                          className="shrink-0 text-bind/40 opacity-0 transition group-hover:opacity-100 hover:text-spot-fail"
+                        >
+                          <IconClose size={11} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 原图对照层：播放位置同步高亮当前小节；版面分析失败时兜底为静态图/PDF */}
+        {showOriginal && originalUrl && (
+          <OriginalSyncPanel
+            scoreId={scoreId}
+            barCount={scoreModelRef.current?.masterBars.length ?? 0}
+            staves={scoreModelRef.current?.tracks[0]?.staves.length ?? 0}
+            currentBar={currentBar}
+            invertScan={invertScan}
+            onToggleInvert={() => setInvertScanOverride(!invertScan)}
+            fallback={
+              originalAssetPath?.toLowerCase().endsWith(".pdf") ? (
+                // 固定 208px：始终小于对照区最大高（min 窗约 212px），消除 iframe 嵌套双滚条
+                <iframe
+                  src={originalUrl}
+                  className={`h-52 w-full rounded border border-hair bg-paper-bright ${invertScan ? "scan-invert" : ""}`}
+                  title="原图"
+                />
+              ) : (
+                <img
+                  src={originalUrl}
+                  alt="原图"
+                  className={`mx-auto max-w-full ${invertScan ? "scan-invert" : ""}`}
+                />
+              )
+            }
+          />
         )}
       </div>
 
@@ -1548,6 +2380,7 @@ ${body}
           playing={playing}
           currentTimeMs={position.currentTimeMs}
           endTimeMs={position.endTimeMs}
+          currentTick={position.currentTick}
           tracks={tracks}
           initialSpeed={practice.data?.speed}
           initialVolume={practice.data?.volume}
@@ -1569,11 +2402,23 @@ ${body}
           midiDevice={midiDevice}
           staffCount={staffCount}
           onToggleFollow={() => void toggleFollow()}
+          waitOn={waitOn}
+          waitPhase={waitPhase}
+          waitBar={waitGateRef.current.armed ? waitGateRef.current.bar + 1 : null}
+          waitProgress={waitProgress}
+          onToggleWait={() => void toggleWait()}
+          onWaitAction={onWaitAction}
+          abRequest={abRequest}
           onFollowScopeChange={changeFollowScope}
           onFollowStrictChange={changeFollowStrict}
           onMidiDeviceChange={(d) => void changeMidiDevice(d)}
           initialTargetBpm={practice.data?.targetBpm}
+          initialLadderOn={practice.data?.ladderEnabled}
+          initialLadderStep={practice.data?.ladderStep}
           onActiveSegmentChange={onActiveSegmentChange}
+          onTransposeChange={(v) => {
+            transposeRef.current = v;
+          }}
           onToggleMute={(track) => {
             if (!atApi) return;
             const current = tracks.find((t) => t.track.index === track.index);
@@ -1824,6 +2669,16 @@ ${body}
         onCancel={() => setConfirmingRerecognize(false)}
       />
 
+      {/* AI 复核脏退出守卫 */}
+      <ConfirmDialog
+        open={confirmDiscardReview}
+        title={t("放弃未保存的复核修改？")}
+        message={t("已应用的复核修改尚未保存，关闭后将丢失。")}
+        confirmLabel={t("放弃修改")}
+        onConfirm={discardReview}
+        onCancel={() => setConfirmDiscardReview(false)}
+      />
+
       {/* 音符修正脏退出守卫 */}
       <ConfirmDialog
         open={confirmDiscardNoteEdits}
@@ -1978,10 +2833,27 @@ function OriginalMenu({
 }
 
 /// 导出下拉菜单（收拢 MIDI / 乐谱源文件两个入口）
-function ExportMenu({ onMidi, onSource, sourceLabel }: { onMidi: () => void; onSource: () => void; sourceLabel: string }) {
+function ExportMenu({
+  onMidi,
+  onAudio,
+  audioPct,
+  audioEncoding,
+  onSource,
+  sourceLabel,
+}: {
+  onMidi: () => void;
+  onAudio: (format: "wav" | "mp3") => void;
+  audioPct: number | null;
+  audioEncoding: boolean;
+  onSource: () => void;
+  sourceLabel: string;
+}) {
   const t = useT();
   const [open, setOpen] = useState(false);
   useDismissOnEsc(open, () => setOpen(false));
+  const audioBusy = audioPct !== null || audioEncoding;
+  const audioLabel = (idle: string) =>
+    audioPct === null ? idle : audioEncoding ? t("MP3 编码中") + ` ${audioPct}%` : t("渲染音频中") + ` ${audioPct}%`;
   return (
     <div className="relative shrink-0">
       <button
@@ -2013,6 +2885,28 @@ function ExportMenu({ onMidi, onSource, sourceLabel }: { onMidi: () => void; onS
               className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim"
             >
               {t("导出 MIDI")}
+            </button>
+            <button
+              role="menuitem"
+              disabled={audioBusy}
+              onClick={() => {
+                setOpen(false);
+                onAudio("wav");
+              }}
+              className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim disabled:opacity-50"
+            >
+              {audioLabel(t("导出音频 (WAV)"))}
+            </button>
+            <button
+              role="menuitem"
+              disabled={audioBusy}
+              onClick={() => {
+                setOpen(false);
+                onAudio("mp3");
+              }}
+              className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim disabled:opacity-50"
+            >
+              {audioLabel(t("导出音频 (MP3)"))}
             </button>
             <button
               role="menuitem"

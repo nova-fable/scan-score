@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlphaTabApi, model } from "@coderline/alphatab";
 import { api as tauriApi, type AbSegment } from "../lib/tauri";
 import type { FollowScope, FollowStatus } from "../lib/score-follow";
+import { enableAccompaniment, disableAccompaniment, DEFAULT_ACCOMP } from "../lib/accompaniment";
 import {
+  IconBand,
   IconClose,
   IconList,
   IconLoop,
@@ -39,6 +41,11 @@ interface Props {
   baseTempo?: number;
   /// 已保存的目标速度（BPM；null = 未设置）
   initialTargetBpm?: number | null;
+  /// 自动爬梯（保存于 practice_state）
+  initialLadderOn?: boolean;
+  initialLadderStep?: number;
+  /// 播放位置 tick（playerPositionChanged 透传；爬梯回绕检测用）
+  currentTick?: number;
   /// 跟随练习模式（MIDI 弹到哪谱子跟到哪）
   followOn?: boolean;
   followStatus?: FollowStatus | null;
@@ -50,6 +57,16 @@ interface Props {
   onFollowScopeChange?: (scope: FollowScope) => void;
   onFollowStrictChange?: (mode: "loose" | "strict") => void;
   onMidiDeviceChange?: (device: string) => void;
+  /// 等我弹（wait mode）：播放到小节边界停下，弹出该小节若干正确音才继续
+  waitOn?: boolean;
+  /// armed=正在等这小节；timeout=超时（出跳过/降速面板）
+  waitPhase?: "armed" | "timeout" | null;
+  waitBar?: number | null;
+  waitProgress?: { got: number; need: number } | null;
+  onToggleWait?: () => void;
+  onWaitAction?: (a: "wait" | "resume") => void;
+  /// 外部请求设置 A-B 循环（如「只练标记段」）；seq 变化即应用一次
+  abRequest?: { startTick: number; endTick: number; seq: number } | null;
   /// 练习状态变化上报（父级防抖落库）
   onPractice?: (p: {
     speed?: number;
@@ -60,9 +77,13 @@ interface Props {
     metronomeVolume?: number;
     countInEnabled?: boolean;
     targetBpm?: number | null;
+    ladderEnabled?: boolean;
+    ladderStep?: number;
   }) => void;
   /// 当前生效的已保存循环段落变化上报（练习日志按分段归因）
   onActiveSegmentChange?: (segmentId: string | null) => void;
+  /// 移调值变化上报（音频导出跟随当前移调）
+  onTransposeChange?: (semitones: number) => void;
 }
 
 function fmtTime(ms: number) {
@@ -93,6 +114,9 @@ export default function PlayerBar({
   initialCountIn,
   baseTempo,
   initialTargetBpm,
+  initialLadderOn,
+  initialLadderStep,
+  currentTick,
   followOn = false,
   followStatus = null,
   followScope = "all",
@@ -100,17 +124,29 @@ export default function PlayerBar({
   midiDevice = "",
   staffCount = 0,
   onToggleFollow,
+  waitOn = false,
+  waitPhase = null,
+  waitBar = null,
+  waitProgress = null,
+  onToggleWait,
+  onWaitAction,
+  abRequest = null,
   onFollowScopeChange,
   onFollowStrictChange,
   onMidiDeviceChange,
   onPractice,
   onActiveSegmentChange,
+  onTransposeChange,
 }: Props) {
   const [speed, setSpeed] = useState(initialSpeed ?? 1);
   const [loop, setLoop] = useState(initialLoop ?? false);
   const [loopA, setLoopA] = useState<number | null>(initialAB?.startTick ?? null);
   const [loopB, setLoopB] = useState<number | null>(initialAB?.endTick ?? null);
   const [metronome, setMetronome] = useState(initialMetronome ?? false);
+  /// 伴奏（鼓+贝斯+和弦垫）：注入 merged MIDI 实现，tick 轴不变（循环/变速/等弹照旧）
+  const [accomp, setAccomp] = useState(false);
+  const [accompVol, setAccompVol] = useState(55);
+  const [accompChs, setAccompChs] = useState<number[]>([]);
   // 滑杆 0-100 映射 alphaTab 官方量程 0.0-3.0(channelSetMixVolume 无上限钳制)
   const METRO_MAX = 3;
   const [metroVol, setMetroVol] = useState(() => {
@@ -121,8 +157,20 @@ export default function PlayerBar({
   });
   const lastMetroVolRef = useRef(metroVol > 0 ? metroVol : 50);
   const [countIn, setCountIn] = useState(initialCountIn ?? false);
-  const [volume, setVolume] = useState(initialVolume ?? 100);
-  const lastVolumeRef = useRef(initialVolume ?? 100);
+  // practice_state 里的 volume 是 0-1 比例（masterVolume 的量纲），滑杆是 0-100。
+  // 两者不能直接传：比例 1.0 会被当成 1/100 显示，界面看着几乎静音，实际却是满音量
+  // （播放器那边恢复的是 masterVolume = p.volume）。这里统一折算成 0-100。
+  const initialVolPct = initialVolume != null ? Math.round(initialVolume * 100) : 100;
+  const [volume, setVolume] = useState(initialVolPct);
+  const lastVolumeRef = useRef(initialVolPct);
+  // 练习状态是异步取回的：挂载时拿到的可能只是缓存里的旧值，refetch 回来后要同步回滑杆，
+  // 否则界面显示的音量与实际（以及库里存的）对不上。本地拖动不会触发它（那边不改查询数据）。
+  useEffect(() => {
+    if (initialVolume == null) return;
+    const pct = Math.round(initialVolume * 100);
+    setVolume(pct);
+    if (pct > 0) lastVolumeRef.current = pct;
+  }, [initialVolume]);
   // 移调:仅影响播放声音(谱面不变);打击乐通道(GM ch9)不动,否则鼓组跑调
   const [transpose, setTranspose] = useState(0);
   // 录音自听:麦克风跟录(点 REC 开始,再点停止并保存),悬浮面板回放/删除
@@ -164,6 +212,65 @@ export default function PlayerBar({
   );
   const currentBpm =
     baseTempo && baseTempo > 0 ? Math.round(baseTempo * (speed || 1)) : null;
+
+  // ── 自动速度爬梯 ──
+  // 循环每回绕一遍算一次"遍"：未标失误 → +step BPM，标了失误 → -step BPM。
+  // 失误来源：跟弹模式的 drift（连续 stray）自动记；手动点「本遍失误」也可记。
+  // 到目标 BPM 提示达成并自动关爬梯（不再继续提速）。
+  const [ladderOn, setLadderOn] = useState(initialLadderOn ?? false);
+  const [ladderStep, setLadderStep] = useState(initialLadderStep ?? 2);
+  const missPendingRef = useRef(false);
+  const prevTickRef = useRef<number | null>(null);
+  const ladderRefs = useRef({ loop: false, loopA: null as number | null, loopB: null as number | null, speed: 1, targetBpm: null as number | null, ladderStep: 2, ladderOn: false });
+  ladderRefs.current = { loop, loopA, loopB, speed, targetBpm, ladderStep, ladderOn };
+
+  useEffect(() => {
+    if (followStatus?.state === "drift") missPendingRef.current = true;
+  }, [followStatus?.state]);
+
+  useEffect(() => {
+    const cur = currentTick;
+    const prev = prevTickRef.current;
+    prevTickRef.current = cur ?? null;
+    const r = ladderRefs.current;
+    if (cur == null || prev == null || !r.ladderOn || !playing || !r.loop) return;
+    const base = baseTempo && baseTempo > 0 ? baseTempo : null;
+    if (!base || !api?.player) return;
+    const lo = r.loopA ?? 0;
+    const hi = r.loopB ?? api.endTick;
+    const span = hi - lo;
+    if (span <= 0) return;
+    // 回绕判定：上一帧在区间尾部（>末端前 1/4），这一帧回到起点附近
+    if (!(prev > cur + 100 && prev >= hi - span * 0.25 && cur <= lo + span * 0.25)) return;
+
+    const miss = missPendingRef.current;
+    missPendingRef.current = false;
+    const curBpm = Math.round(base * r.speed);
+    const nextBpm = Math.max(20, curBpm + (miss ? -r.ladderStep : r.ladderStep));
+    const nextSpeed = Math.min(3, Math.max(0.25, nextBpm / base));
+    if (Math.abs(nextSpeed - r.speed) > 0.001) {
+      setSpeed(nextSpeed);
+      api.player.playbackSpeed = nextSpeed;
+      onPractice?.({ speed: nextSpeed });
+      const nb = Math.round(base * nextSpeed);
+      // 每遍一条 BPM 记录（时长为 0，只作爬梯数据点，不进时长统计）
+      tauriApi.add_practice_time(scoreId, 0, nb, activeSegId ?? undefined).catch(() => {});
+      showToast(
+        {
+          message: miss
+            ? t("本遍失误，回到 {n} BPM", { n: String(nb) })
+            : t("本遍通过，提速到 {n} BPM", { n: String(nb) }),
+        },
+        2500,
+      );
+      if (!miss && r.targetBpm != null && nb >= r.targetBpm) {
+        showToast({ message: t("达到目标速度 {n} BPM 🎯", { n: String(r.targetBpm) }) }, 6000);
+        setLadderOn(false);
+        onPractice?.({ ladderEnabled: false });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentTick]);
   // 跟随练习:MIDI 设备列表(面板展开/开启时才拉取)与状态文案
   const midiInputs = useQuery({
     queryKey: ["midiInputs"],
@@ -300,6 +407,21 @@ export default function PlayerBar({
     }
   }, [api, initialAB, initialLoop]);
 
+  // 外部请求的 A-B 循环（seq 递增即应用一次）
+  useEffect(() => {
+    if (!abRequest || !api?.player) return;
+    const lo = Math.min(abRequest.startTick, abRequest.endTick);
+    const hi = Math.max(abRequest.startTick, abRequest.endTick);
+    setLoopA(lo);
+    setLoopB(hi);
+    api.player.playbackRange = { startTick: lo, endTick: hi };
+    api.player.isLooping = true;
+    setLoop(true);
+    setActiveSegId(null);
+    onPractice?.({ ab: { startTick: lo, endTick: hi }, loopEnabled: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [abRequest?.seq]);
+
   // 恢复节拍器/预备拍（api 就绪后一次性应用；后续变化由各控件直接写 player 并上报落库）
   const metroAppliedRef = useRef(false);
   useEffect(() => {
@@ -342,6 +464,10 @@ export default function PlayerBar({
   // effect 同样必须在 `if (!api) return null` 之前,hook 顺序才稳定。
   useEffect(() => {
     if (transpose !== 0) applyTranspose(transpose, tracks);
+    if (accomp && api?.player && api.score) {
+      const chs = enableAccompaniment(api, { ...DEFAULT_ACCOMP, volume: accompVol / 100 });
+      if (chs) setAccompChs(chs);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracks]);
 
@@ -413,6 +539,25 @@ export default function PlayerBar({
       }
     }
     api.player.applyTranspositionPitches(map);
+    onTransposeChange?.(semitones);
+  };
+  // 伴奏开关：开 = 注入鼓/贝斯/垫事件后整体替换播放 midi（保留播放位置）；
+  // 关 = loadMidiForScore 还原。重载谱(tracks 变化)时开着就重新注入
+  const toggleAccomp = () => {
+    if (!api?.player) return;
+    const next = !accomp;
+    if (next) {
+      const chs = enableAccompaniment(api, { ...DEFAULT_ACCOMP, volume: accompVol / 100 });
+      if (!chs || chs.length === 0) {
+        showToast({ message: t("伴奏开启失败：谱面还没准备好") });
+        return;
+      }
+      setAccompChs(chs);
+    } else {
+      disableAccompaniment(api);
+      setAccompChs([]);
+    }
+    setAccomp(next);
   };
   const toggleMetronome = () => {
     const next = !metronome;
@@ -758,6 +903,66 @@ export default function PlayerBar({
             </div>
           </div>
         )}
+        {/* 等我弹：播放到小节边界停下，弹对才继续；超时弹跳过/降速面板 */}
+        {onToggleWait && (
+          <div className="group/wait relative flex items-center">
+            <button
+              onClick={onToggleWait}
+              aria-pressed={waitOn}
+              className={`h-8 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-semibold ${
+                waitPhase === "timeout"
+                  ? "animate-pulse border-gold bg-gold/25 text-ink"
+                  : waitOn
+                    ? "border-gold bg-gold/15 text-ink"
+                    : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+              }`}
+              title={t("等我弹（播放到每小节停下，弹对才继续，需 MIDI 输入）")}
+              aria-label={t("等我弹")}
+            >
+              {waitOn && waitPhase === "armed" && waitProgress
+                ? t("等弹 {got}/{need}", {
+                    got: String(waitProgress.got),
+                    need: String(waitProgress.need),
+                  })
+                : t("等弹")}
+            </button>
+            {waitPhase === "timeout" && (
+              <div className="absolute bottom-full left-1/2 z-30 -translate-x-1/2 pb-1.5">
+                <div className="w-64 rounded-lg border border-hair bg-paper-bright p-3 shadow-lg">
+                  <div className="text-xs font-semibold text-bind">
+                    {t("小节 {n} 一直没弹出来", { n: String(waitBar ?? "") })}
+                  </div>
+                  <div className="mt-2 flex flex-col gap-1.5">
+                    <button
+                      onClick={() => onWaitAction?.("wait")}
+                      className="rounded-md border border-hair-strong px-2 py-1 text-xs text-bind hover:bg-paper-dim"
+                    >
+                      {t("继续等")}
+                    </button>
+                    <button
+                      onClick={() => {
+                        const next = Math.max(0.25, speed * 0.9);
+                        setSpeed(next);
+                        if (api?.player) api.player.playbackSpeed = next;
+                        onPractice?.({ speed: next });
+                        onWaitAction?.("resume");
+                      }}
+                      className="rounded-md border border-hair-strong px-2 py-1 text-xs text-bind hover:bg-paper-dim"
+                    >
+                      {t("降速 10% 继续")}
+                    </button>
+                    <button
+                      onClick={() => onWaitAction?.("resume")}
+                      className="rounded-md bg-ink px-2 py-1 text-xs font-semibold text-paper hover:opacity-90"
+                    >
+                      {t("跳过，继续播放")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         {/* 节拍器:hover 弹出上方音量面板;滑杆拖到 0 即关闭,拉起即开启 */}
         <div className="group/metro relative flex items-center">
         <button
@@ -827,6 +1032,49 @@ export default function PlayerBar({
                 />
                 {t("预备拍")}
               </label>
+            </div>
+          </div>
+        </div>
+
+        {/* 伴奏（鼓+贝斯+和弦垫）：hover 弹出音量面板 */}
+        <div className="group/accomp relative flex items-center">
+          <button
+            onClick={toggleAccomp}
+            className={`grid h-8 w-8 place-items-center rounded-full border ${
+              accomp
+                ? "border-ink/60 bg-ink/10 text-ink"
+                : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+            }`}
+            title={t("伴奏（鼓+贝斯+和弦垫）")}
+            aria-label={t("伴奏")}
+            aria-pressed={accomp}
+          >
+            <IconBand size={14} />
+          </button>
+          <div className="pointer-events-none absolute bottom-full left-1/2 z-20 -translate-x-1/2 pb-1.5 opacity-0 transition-opacity duration-150 group-focus-within/accomp:pointer-events-auto group-focus-within/accomp:opacity-100 group-hover/accomp:pointer-events-auto group-hover/accomp:opacity-100">
+            <div className="rounded-lg border border-hair bg-paper-bright px-3 py-2 shadow-lg">
+              <label
+                className="flex items-center gap-2 whitespace-nowrap text-xs text-bind/60"
+                title={t("伴奏音量")}
+              >
+                {t("伴奏音量")}
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={accompVol}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setAccompVol(v);
+                    if (accomp && api?.player) {
+                      for (const ch of accompChs) api.player.setChannelVolume(ch, v / 100);
+                    }
+                  }}
+                  className="w-28 accent-ink"
+                  aria-label={t("伴奏音量")}
+                />
+              </label>
+              <div className="mt-1.5 text-[10px] text-bind/45">{t("鼓 · 贝斯 · 和弦垫")}</div>
             </div>
           </div>
         </div>
@@ -1085,11 +1333,73 @@ export default function PlayerBar({
                       : t("距目标还差 {n} BPM", { n: String(targetBpm - currentBpm) })}
                   </div>
                 )}
+                {/* 自动爬梯：循环过一遍 ±step BPM；失误点「本遍失误」回落 */}
+                <div className="mt-2 flex items-center justify-between gap-3 border-t border-hair pt-2">
+                  <label
+                    className="flex cursor-pointer items-center gap-1.5 text-xs text-bind/70"
+                    title={t("循环每过一遍自动提速；开启循环（L）后生效，弹错点「本遍失误」回落")}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ladderOn}
+                      onChange={(e) => {
+                        const v = e.target.checked;
+                        setLadderOn(v);
+                        missPendingRef.current = false;
+                        onPractice?.({ ladderEnabled: v });
+                      }}
+                      className="accent-ink"
+                    />
+                    {t("自动爬梯")}
+                  </label>
+                  <label className="flex items-center gap-1 text-xs text-bind/60">
+                    ±
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={ladderStep}
+                      onChange={(e) => {
+                        const v = Math.round(Number(e.target.value));
+                        if (Number.isFinite(v) && v >= 1 && v <= 20) {
+                          setLadderStep(v);
+                          onPractice?.({ ladderStep: v });
+                        }
+                      }}
+                      aria-label={t("每遍步进（BPM）")}
+                      className="w-12 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-0.5 text-right text-xs tabular-nums text-bind outline-none focus:border-ink"
+                    />
+                    {t("BPM/遍")}
+                  </label>
+                </div>
+                {ladderOn && !loop && (
+                  <div className="mt-1 text-[11px] text-bind/55">
+                    {t("爬梯已开，开启循环（L / A-B 段）后每过一遍生效")}
+                  </div>
+                )}
               </>
             )}
           </div>
         </div>
       </div>
+
+      {/* 本遍失误标记：爬梯开启时显示，下一遍回绕时回落步进 */}
+      {ladderOn && (
+        <button
+          onClick={() => {
+            missPendingRef.current = true;
+            showToast({ message: t("已记：本遍失误，过遍时回落") }, 1800);
+          }}
+          className={`ml-1 h-8 whitespace-nowrap rounded-full border px-2.5 text-[11px] ${
+            missPendingRef.current
+              ? "border-spot-fail/60 bg-spot-fail/10 font-semibold text-spot-fail"
+              : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+          }`}
+          title={t("本遍弹错了，下一遍开始时回落步进")}
+        >
+          {t("失误")}
+        </button>
+      )}
 
         {/* 轨道 chip 的唯一用途是分轨静音；单轨时"静音唯一音轨"等于静音全曲，没有意义 */}
         {tracks.length > 1 && (

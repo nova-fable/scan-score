@@ -262,6 +262,18 @@ button {
   border-bottom: 1px solid var(--line);
 }
 
+/* 页面题名下的烫金短划:书封「双细线」的轻量版。
+   原来是一条 4px 通栏 double 金线,横贯整页像被划了一道,太重；
+   改成题名下方一小段烫金短划,保留意象但不压版面。 */
+.page-accent {
+  margin-top: 0.5rem;
+  width: 2.25rem;
+  height: 3px;
+  border-radius: 9999px;
+  background: var(--color-gold);
+  opacity: 0.7;
+}
+
 /* alphaTab 容器 */
 .at-viewer {
   height: 100%;
@@ -307,6 +319,43 @@ button {
 .night .at-viewer .at-follow-cursor {
   background: rgba(213, 184, 92, 0.22);
   outline-color: rgba(213, 184, 92, 0.5);
+}
+/* 小节批注徽标：自绘 overlay（同 follow-cursor 定位机制），点击穿透；
+   难点 ▲ 烫金实底、目标 ◎ 墨绿描边、备注 ✎ 纸面描边 */
+.at-viewer .at-mark-badge {
+  position: absolute;
+  font-size: 9px;
+  line-height: 1;
+  padding: 2px 3px;
+  border-radius: 3px;
+  pointer-events: none;
+  z-index: 5;
+  color: #b08d2a;
+  background: rgba(199, 169, 78, 0.28);
+  border: 1px solid rgba(176, 141, 42, 0.5);
+}
+.at-viewer .at-mark-target {
+  color: var(--color-ink);
+  background: rgba(30, 70, 54, 0.1);
+  border-color: rgba(30, 70, 54, 0.4);
+}
+.at-viewer .at-mark-note {
+  color: #6b6455;
+  background: rgba(243, 238, 222, 0.85);
+  border-color: rgba(185, 173, 138, 0.7);
+}
+.night .at-viewer .at-mark-note {
+  color: #d8d0b8;
+  background: rgba(40, 44, 38, 0.85);
+}
+/* TAB 品/弦高亮：盖在品位数字上的烫金圆角块（自绘 overlay，同 follow-cursor 机制） */
+.at-viewer .at-note-hi {
+  position: absolute;
+  background: rgba(213, 184, 92, 0.4);
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(176, 141, 42, 0.6);
+  pointer-events: none;
+  z-index: 5;
 }
 .at-viewer svg {
   display: block;

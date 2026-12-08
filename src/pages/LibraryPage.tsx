@@ -245,6 +245,7 @@ export default function LibraryPage() {
   const [status, setStatus] = useState("");
   const [tag, setTag] = useState("");
   const [sort, setSort] = useState<"default" | "title">("default");
+  const [markedOnly, setMarkedOnly] = useState(false);
   const queryClient = useQueryClient();
   const searchRef = useRef<HTMLInputElement>(null);
   const lastCheckedRef = useRef<string | null>(null);
@@ -257,6 +258,14 @@ export default function LibraryPage() {
   const [confirmState, setConfirmState] = useState<
     { kind: "single"; score: Score } | { kind: "batch"; ids: string[] } | null
   >(null);
+  // 导入去重弹窗：命中已有条目的文件，逐项选 跳过/保留两份/覆盖
+  const [dupList, setDupList] = useState<{ path: string; existing: Score }[] | null>(null);
+  const [dupAction, setDupAction] = useState<Record<string, "skip" | "keep" | "overwrite">>({});
+  const dupDialogRef = useDialog(dupList !== null, () => setDupList(null));
+  // 批量编辑弹窗
+  const [batchEdit, setBatchEdit] = useState(false);
+  const [batchForm, setBatchForm] = useState({ title: "", instrument: "", addTags: "", removeTags: "" });
+  const batchDialogRef = useDialog(batchEdit, () => setBatchEdit(false));
 
   // 搜索防抖：输入即时回显，300ms 后才触发查询
   useEffect(() => {
@@ -297,6 +306,12 @@ export default function LibraryPage() {
     [scoresList],
   );
   const hasProcessing = scoresList.some((s) => s.status === "processing");
+  // 「有标记」筛选：有批注小节的曲目 id 集合
+  const markedIds = useQuery({
+    queryKey: ["marksAll"],
+    queryFn: () => api.scores_with_marks(),
+    enabled: markedOnly,
+  });
   const allJobs = useQuery({
     queryKey: ["jobs", "queue"],
     queryFn: () => api.listJobs(),
@@ -355,13 +370,18 @@ export default function LibraryPage() {
   });
 
   const doImport = useMutation({
-    mutationFn: async (paths: string[]) => {
-      if (!paths.length) return null;
-      return api.importFiles(paths);
+    mutationFn: async (arg: { paths: string[]; dupAction?: "skip" | "keep" | "overwrite" }) => {
+      if (!arg.paths.length) return null;
+      return api.importFiles(arg.paths, arg.dupAction);
     },
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["scores"] });
       if (res) {
+        // 去重命中：弹出逐项处理
+        if (res.duplicates.length) {
+          setDupList(res.duplicates);
+          setDupAction(Object.fromEntries(res.duplicates.map((d) => [d.path, "skip" as const])));
+        }
         const skippedNote = res.skipped.length
           ? t("，跳过 {n} 个：{names}{more}", {
               n: res.skipped.length,
@@ -372,28 +392,76 @@ export default function LibraryPage() {
               more: res.skipped.length > 3 ? t("等") : "",
             })
           : "";
-        showToast(
-          {
-            message: t("已导入 {n} 个文件{skip}", {
-              n: res.imported.length,
-              skip: skippedNote,
-            }),
-          },
-          res.skipped.length ? 8000 : 4000,
-        );
+        if (res.imported.length || res.skipped.length) {
+          showToast(
+            {
+              message: t("已导入 {n} 个文件{skip}", {
+                n: res.imported.length,
+                skip: skippedNote,
+              }),
+            },
+            res.skipped.length ? 8000 : 4000,
+          );
+        }
       }
     },
     onError: (e) => showToast({ message: t("导入失败：{e}", { e: String(e) }) }, 6000),
   });
 
+  const mergedPathsRef = useRef<string[]>([]);
   const doImportMerged = useMutation({
-    mutationFn: (paths: string[]) => api.importMerged(paths),
-    onSuccess: () => {
+    mutationFn: (arg: { paths: string[]; dupAction?: "skip" | "keep" }) =>
+      api.importMerged(arg.paths, arg.dupAction),
+    onSuccess: (res) => {
       setFolderFiles(null);
       queryClient.invalidateQueries({ queryKey: ["scores"] });
-      showToast({ message: t("已合并导入为一首曲子（待识别）") });
+      if (res?.score) {
+        showToast({ message: t("已合并导入为一首曲子（待识别）") });
+      } else if (res?.duplicateOf) {
+        const paths = mergedPathsRef.current;
+        showToast(
+          {
+            message: t("与已有条目「{t}」内容相同，未导入", { t: res.duplicateOf.title }),
+            actionLabel: t("仍要导入"),
+            onAction: () => doImportMerged.mutate({ paths, dupAction: "keep" }),
+          },
+          8000,
+        );
+      }
     },
     onError: (e) => showToast({ message: t("合并导入失败：{e}", { e: String(e) }) }, 6000),
+  });
+
+  /// 去重弹窗确定：按每项选择分组再各调一次导入
+  const resolveDups = async () => {
+    if (!dupList) return;
+    const groups = new Map<string, string[]>();
+    for (const d of dupList) {
+      const a = dupAction[d.path] ?? "skip";
+      if (a === "skip") continue;
+      groups.set(a, [...(groups.get(a) ?? []), d.path]);
+    }
+    setDupList(null);
+    for (const [action, paths] of groups) {
+      doImport.mutate({ paths, dupAction: action as "keep" | "overwrite" });
+    }
+  };
+
+  const doBatchEdit = useMutation({
+    mutationFn: () =>
+      api.batchUpdateScores([...selected], {
+        title: batchForm.title.trim() || undefined,
+        instrument: batchForm.instrument || undefined,
+        addTags: batchForm.addTags.split(/[,，、\s]+/).filter(Boolean),
+        removeTags: batchForm.removeTags.split(/[,，、\s]+/).filter(Boolean),
+      }),
+    onSuccess: () => {
+      setBatchEdit(false);
+      setSelected(new Set());
+      queryClient.invalidateQueries({ queryKey: ["scores"] });
+      showToast({ message: t("已批量更新所选曲谱") });
+    },
+    onError: (e) => showToast({ message: t("批量更新失败：{e}", { e: String(e) }) }, 6000),
   });
 
   // 粘贴导入:截图/复制图片后 Cmd/Ctrl+V 直接进曲库(Rust 侧 arboard 读剪贴板,走标准导入管线)
@@ -447,7 +515,7 @@ export default function LibraryPage() {
         } else if (p.type === "drop") {
           dropDepth.current = 0;
           setDragging(false);
-          doImport.mutate(p.paths);
+          doImport.mutate({ paths: p.paths });
         }
       });
     } catch {
@@ -461,7 +529,7 @@ export default function LibraryPage() {
 
   const pickAndImport = async () => {
     const paths = await api.pickImportFiles();
-    doImport.mutate(paths);
+    doImport.mutate({ paths });
   };
 
   const confirmDelete = () => {
@@ -476,17 +544,21 @@ export default function LibraryPage() {
   };
 
   // 软删除中的曲谱立即从列表隐藏；排序为纯客户端行为
-  const visibleScores = useMemo(
-    () => scoresList.filter((s) => !pendingDeleteIds.includes(s.id)),
-    [scoresList, pendingDeleteIds],
-  );
+  const visibleScores = useMemo(() => {
+    let list = scoresList.filter((s) => !pendingDeleteIds.includes(s.id));
+    if (markedOnly) {
+      const ids = new Set(markedIds.data ?? []);
+      list = list.filter((s) => ids.has(s.id));
+    }
+    return list;
+  }, [scoresList, pendingDeleteIds, markedOnly, markedIds.data]);
   const sortedScores = useMemo(() => {
     if (sort === "title") {
       return [...visibleScores].sort((a, b) => a.title.localeCompare(b.title, "zh-Hans-CN"));
     }
     return visibleScores;
   }, [visibleScores, sort]);
-  const hasFilter = !!(search || instrument || status || tag);
+  const hasFilter = !!(search || instrument || status || tag || markedOnly);
   const isBatchMode = selected.size > 0;
   // 首次空库时，空态里的「导入乐谱」是唯一主按钮，头部入口让位隐藏
   const isEmptyLibrary = !scores.isLoading && scoresList.length === 0 && !hasFilter;
@@ -519,13 +591,13 @@ export default function LibraryPage() {
             }}
             placeholder={t("搜索标题 / 作曲者…")}
             aria-label={t("搜索标题或作曲者")}
-            className="w-56 rounded-lg border border-hair-strong bg-paper-bright px-3 py-1.5 text-sm text-bind outline-none placeholder:text-bind/45 focus:border-ink"
+            className="h-[30px] w-56 rounded-lg border border-hair-strong bg-paper-bright px-3 text-sm text-bind outline-none placeholder:text-bind/45 focus:border-ink"
           />
           <select
             value={instrument}
             onChange={(e) => setInstrument(e.target.value)}
             aria-label="按乐器筛选"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             <option value="">{t("全部乐器")}</option>
             <option value="piano">{t("钢琴")}</option>
@@ -536,7 +608,7 @@ export default function LibraryPage() {
             value={status}
             onChange={(e) => setStatus(e.target.value)}
             aria-label="按状态筛选"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             {STATUS_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>
@@ -548,7 +620,7 @@ export default function LibraryPage() {
             value={tag}
             onChange={(e) => setTag(e.target.value)}
             aria-label="按标签筛选"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             <option value="">全部标签</option>
             {allTags.map((t) => (
@@ -561,11 +633,23 @@ export default function LibraryPage() {
             value={sort}
             onChange={(e) => setSort(e.target.value as "default" | "title")}
             aria-label="排序方式"
-            className="rounded-lg border border-hair-strong bg-paper-bright px-2 py-1.5 text-sm text-bind outline-none focus:border-ink"
+            className="h-[30px] rounded-lg border border-hair-strong bg-paper-bright px-2 text-sm text-bind outline-none focus:border-ink"
           >
             <option value="default">{t("排序：添加顺序")}</option>
             <option value="title">{t("排序：标题")}</option>
           </select>
+          <button
+            onClick={() => setMarkedOnly((v) => !v)}
+            aria-pressed={markedOnly}
+            title={t("只看有小节批注的曲子")}
+            className={`h-[30px] whitespace-nowrap rounded-lg border px-2.5 text-sm ${
+              markedOnly
+                ? "border-ink/50 bg-ink/10 font-semibold text-ink"
+                : "border-hair-strong bg-paper-bright text-bind hover:bg-paper-dim"
+            }`}
+          >
+            {t("有标记")}
+          </button>
         </div>
         <div className="flex-1" />
         {queuedCount > 0 && (
@@ -593,6 +677,12 @@ export default function LibraryPage() {
               className="whitespace-nowrap rounded-md bg-ink px-3 py-1 text-sm font-semibold text-paper hover:bg-ink-bright disabled:opacity-50"
             >
               {t("识别所选")}
+            </button>
+            <button
+              onClick={() => setBatchEdit(true)}
+              className="whitespace-nowrap rounded-md border border-hair-strong px-3 py-1 text-sm text-bind/80 hover:bg-paper-dim"
+            >
+              {t("批量编辑")}
             </button>
             <button
               onClick={() => setConfirmState({ kind: "batch", ids: [...selected] })}
@@ -717,6 +807,7 @@ export default function LibraryPage() {
                   setInstrument("");
                   setStatus("");
                   setTag("");
+                  setMarkedOnly(false);
                 }}
                 className="mt-3 rounded-lg border border-hair-strong px-3 py-1.5 text-sm text-bind/80 hover:bg-paper-dim"
               >
@@ -796,9 +887,10 @@ export default function LibraryPage() {
               <button
                 onClick={() => {
                   if (mergeChecked && folderFiles.length > 1) {
-                    doImportMerged.mutate(folderFiles);
+                    mergedPathsRef.current = folderFiles;
+                    doImportMerged.mutate({ paths: folderFiles });
                   } else {
-                    doImport.mutate(folderFiles);
+                    doImport.mutate({ paths: folderFiles });
                     setFolderFiles(null);
                   }
                 }}
@@ -806,6 +898,152 @@ export default function LibraryPage() {
                 className="rounded-lg bg-ink px-4 py-1.5 text-sm font-semibold text-paper hover:bg-ink-bright disabled:opacity-50"
               >
                 {doImportMerged.isPending ? t("导入中…") : t("导入")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 导入去重弹窗：命中已有条目的文件逐项决定 */}
+      {dupList && (
+        <div className="anim-fade-in fixed inset-0 z-30 grid place-items-center bg-black/30">
+          <div
+            ref={dupDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="重复文件处理"
+            className="anim-pop-in w-[480px] rounded-xl border border-hair bg-paper-bright p-5 shadow-xl"
+          >
+            <div className="text-sm font-semibold text-bind">
+              {t("发现 {n} 个重复文件", { n: dupList.length })}
+            </div>
+            <div className="mt-1 text-xs text-bind/60">
+              {t("内容与曲库已有条目相同（按文件内容比对）。覆盖会替换该条目的原文件并回到待识别，练习记录保留。")}
+            </div>
+            <div className="mt-3 max-h-56 overflow-auto rounded-lg border border-hair bg-paper-dim/60 p-2">
+              {dupList.map((d) => (
+                <div key={d.path} className="border-b border-hair/60 py-1.5 last:border-0">
+                  <div className="truncate text-xs font-semibold text-bind" title={d.path}>
+                    {d.path.split("/").pop()}
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-2 text-[11px] text-bind/60">
+                    <span className="truncate">{t("同")}「{d.existing.title}」</span>
+                    <span className="flex-1" />
+                    {(
+                      [
+                        ["skip", t("跳过")],
+                        ["keep", t("保留两份")],
+                        ["overwrite", t("覆盖")],
+                      ] as const
+                    ).map(([v, label]) => (
+                      <button
+                        key={v}
+                        onClick={() => setDupAction((m) => ({ ...m, [d.path]: v }))}
+                        aria-pressed={(dupAction[d.path] ?? "skip") === v}
+                        className={`rounded border px-2 py-0.5 text-[11px] ${
+                          (dupAction[d.path] ?? "skip") === v
+                            ? "border-ink/60 bg-ink/10 font-semibold text-ink"
+                            : "border-hair-strong text-bind/60 hover:bg-paper-dim"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setDupList(null)}
+                className="rounded-lg border border-hair-strong px-4 py-1.5 text-sm text-bind/80 hover:bg-paper-dim"
+              >
+                {t("取消")}
+              </button>
+              <button
+                onClick={resolveDups}
+                className="rounded-lg bg-ink px-4 py-1.5 text-sm font-semibold text-paper hover:bg-ink-bright"
+              >
+                {t("确定")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 批量编辑弹窗 */}
+      {batchEdit && (
+        <div className="anim-fade-in fixed inset-0 z-30 grid place-items-center bg-black/30">
+          <div
+            ref={batchDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量编辑"
+            className="anim-pop-in w-[420px] rounded-xl border border-hair bg-paper-bright p-5 shadow-xl"
+          >
+            <div className="text-sm font-semibold text-bind">
+              {t("批量编辑 {n} 个曲谱", { n: selected.size })}
+            </div>
+            <div className="mt-3 space-y-3 text-sm">
+              <label className="block">
+                <span className="mb-1 block text-xs text-bind/60">
+                  {t("统一标题（留空不改）")}
+                </span>
+                <input
+                  value={batchForm.title}
+                  onChange={(e) => setBatchForm((f) => ({ ...f, title: e.target.value }))}
+                  className="w-full rounded-lg border border-hair-strong bg-paper-bright px-3 py-1.5 text-bind outline-none focus:border-ink/50"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-bind/60">{t("乐器")}</span>
+                <select
+                  value={batchForm.instrument}
+                  onChange={(e) => setBatchForm((f) => ({ ...f, instrument: e.target.value }))}
+                  className="w-full rounded-lg border border-hair-strong bg-paper-bright px-3 py-1.5 text-bind outline-none focus:border-ink/50"
+                >
+                  <option value="">{t("（不修改）")}</option>
+                  <option value="piano">{t("钢琴")}</option>
+                  <option value="guitar">{t("吉他")}</option>
+                  <option value="other">{t("其他")}</option>
+                </select>
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-bind/60">
+                  {t("加标签（多个用逗号分隔）")}
+                </span>
+                <input
+                  value={batchForm.addTags}
+                  onChange={(e) => setBatchForm((f) => ({ ...f, addTags: e.target.value }))}
+                  placeholder={t("例如：练习曲, 难点")}
+                  className="w-full rounded-lg border border-hair-strong bg-paper-bright px-3 py-1.5 text-bind outline-none focus:border-ink/50"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-bind/60">
+                  {t("移除标签（多个用逗号分隔）")}
+                </span>
+                <input
+                  value={batchForm.removeTags}
+                  onChange={(e) => setBatchForm((f) => ({ ...f, removeTags: e.target.value }))}
+                  className="w-full rounded-lg border border-hair-strong bg-paper-bright px-3 py-1.5 text-bind outline-none focus:border-ink/50"
+                />
+              </label>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setBatchEdit(false)}
+                disabled={doBatchEdit.isPending}
+                className="rounded-lg border border-hair-strong px-4 py-1.5 text-sm text-bind/80 hover:bg-paper-dim disabled:opacity-50"
+              >
+                {t("取消")}
+              </button>
+              <button
+                onClick={() => doBatchEdit.mutate()}
+                disabled={doBatchEdit.isPending}
+                className="rounded-lg bg-ink px-4 py-1.5 text-sm font-semibold text-paper hover:bg-ink-bright disabled:opacity-50"
+              >
+                {doBatchEdit.isPending ? t("保存中…") : t("应用")}
               </button>
             </div>
           </div>

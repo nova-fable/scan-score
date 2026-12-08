@@ -100,9 +100,9 @@ export default function SettingsPage() {
   return (
     <div className="h-full overflow-auto p-6">
       <div className="max-w-2xl">
-        {/* 附录扉:题名 + 烫金双细线(与封面呼应) */}
+        {/* 附录扉:题名 + 烫金短划(与封面呼应) */}
         <h1 className="font-disp text-xl font-black text-bind">设置</h1>
-        <div className="mt-3 border-t-4 border-double border-gold/45" />
+        <div className="page-accent" />
 
         <div className="mt-2 grid">
           <Row label={t("语言")} hint={t("UI 语言:跟随系统 / 中文 / English")}>

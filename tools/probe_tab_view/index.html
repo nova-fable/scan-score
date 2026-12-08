@@ -1,0 +1,127 @@
+<!doctype html>
+<!-- P9 探针：真实 score.atx → 复刻 ScoreViewer 的 stringed 自动开 TAB + activeBeats 音符高亮。
+     验证 (1) stringed 检出 (2) showTablature 生效后 SVG 出现 TAB 文本元素
+          (3) 播放时 activeBeatsChanged 触发且 noteHeadBounds 可用 -->
+<html>
+<head><meta charset="utf-8" /><title>probe-tab-view</title></head>
+<body>
+<div id="scroll" style="height:700px;overflow:auto"><div id="el" style="width:800px"></div></div>
+<pre id="result">RUNNING</pre>
+<script src="/node_modules/@coderline/alphatab/dist/alphaTab.min.js"></script>
+<script>
+const out = (m) => { document.getElementById("result").textContent = m; };
+const log = [];
+const emit = (k, v) => { log.push(`${k}=${v}`); out(log.join("\n")); };
+emit("script", "started");
+window.onerror = (m, s, l) => out("ERROR " + m + " @" + s + ":" + l);
+(async () => {
+  try {
+    const atx = await (await fetch("score.atx")).text();
+    emit("atx_bytes", atx.length);
+    emit("atx_head", JSON.stringify(atx.slice(0, 120)));
+    emit("atx_tail", JSON.stringify(atx.slice(-60)));
+    const settings = new alphaTab.Settings();
+    settings.core.engine = "svg";
+    settings.core.fontDirectory = "/font/";
+    settings.core.includeNoteBounds = true;
+    settings.player.enablePlayer = true;
+    settings.player.soundFont = "/soundfont/GeneralUser.sf2";
+    settings.player.scrollElement = document.getElementById("scroll");
+    const api = new alphaTab.AlphaTabApi(document.getElementById("el"), settings);
+    let stringed = false;
+    let activeBeatEvents = 0, lastHits = 0;
+    api.scoreLoaded.on((score) => {
+      for (const t of score.tracks) for (const st of t.staves) {
+        if (st.isStringed) { stringed = true; if (!st.showTablature) st.showTablature = true; }
+      }
+      if (stringed) api.render();
+    });
+    api.activeBeatsChanged.on((args) => {
+      activeBeatEvents++;
+      let hits = 0;
+      for (const beat of args.activeBeats) {
+        const bb = api.boundsLookup?.findBeat(beat);
+        for (const nb of bb?.notes ?? []) if (nb.note.isStringed) hits++;
+      }
+      lastHits = hits;
+    });
+    const renderDone = new Promise((res) => api.postRenderFinished.on(res));
+    await new Promise((res, rej) => {
+      api.playerReady.on(res);
+      api.error.on((e) => emit("apierr", JSON.stringify({
+        msg: e?.message, type: e?.type, props: Object.getOwnPropertyNames(e),
+        stack: String(e?.stack ?? "").split("\n").slice(0, 6),
+        cause: e?.cause ? JSON.stringify({ m: e.cause.message, props: Object.getOwnPropertyNames(e.cause), diag: e.cause.diagnostics ?? e.cause.diagnostic ?? null, inner: String(e.cause.innerError ?? e.cause.cause ?? "") }).slice(0, 900) : null,
+      }).slice(0, 3000)));
+      api.tex(atx);
+    });
+    await renderDone; // 等 showTablature 触发的那次重绘
+    const st = api.score.tracks[0].staves[0];
+    emit("isStringed", st.isStringed);
+    emit("showTablature", st.showTablature);
+    emit("showStandardNotation", st.showStandardNotation);
+    const texts = document.querySelectorAll("#el svg text").length;
+    emit("svg_text_nodes", texts); // TAB 品数字 = text 元素；五线谱无 text
+    // 播放 2.5s 真实时间，数 activeBeatsChanged 与品/弦命中
+    api.play();
+    await new Promise((r) => setTimeout(r, 2500));
+    emit("timePos_after_play", Math.round(api.timePosition));
+    emit("state", api.state);
+    api.pause();
+    emit("activeBeats_events", activeBeatEvents);
+    emit("last_stringed_hits", lastHits);
+    // 无头音频时钟不推进，改为手动走一遍高亮计算路径（findBeat → notes → noteHeadBounds）
+    let manualHits = 0, hitSample = "";
+    for (const bar of api.score.tracks[0].staves[0].bars.slice(0, 4)) {
+      for (const beat of bar.voices[0].beats) {
+        const bb = api.boundsLookup?.findBeat(beat);
+        for (const nb of bb?.notes ?? []) {
+          if (!nb.note.isStringed) continue;
+          manualHits++;
+          const b = nb.noteHeadBounds;
+          if (!hitSample) hitSample = `fret${nb.note.fret}.str${nb.note.string} @x${Math.round(b.x)},y${Math.round(b.y)},w${Math.round(b.w)}`;
+        }
+      }
+    }
+    emit("manual_note_hits", manualHits);
+    emit("hit_sample", hitSample);
+    // 把命中点画成生产同款 overlay：同 ScoreViewer 的 text-glyph 过滤逻辑
+    const host = document.getElementById("el");
+    host.style.position = "relative";
+    const cRect = host.getBoundingClientRect();
+    const glyphs = Array.from(host.querySelectorAll("svg text")).map((t) => {
+      const r = t.getBoundingClientRect();
+      return { cx: r.left + r.width / 2 - cRect.left, cy: r.top + r.height / 2 - cRect.top,
+        left: r.left - cRect.left, top: r.top - cRect.top, w: r.width, h: r.height, s: t.textContent ?? "" };
+    }).filter((g) => /^[\dx]+$/.test(g.s));
+    let glyphHits = 0;
+    for (const bar of api.score.tracks[0].staves[0].bars.slice(1, 4)) {
+      for (const beat of bar.voices[0].beats) {
+        const bb = api.boundsLookup?.findBeat(beat);
+        if (!bb?.notes?.length) continue;
+        const x0 = bb.realBounds.x, x1 = x0 + bb.realBounds.w;
+        const stdBottom = Math.max(...bb.notes.filter((nb) => nb.note.isStringed).map((nb) => nb.noteHeadBounds.y + nb.noteHeadBounds.h), -Infinity);
+        for (const g of glyphs.filter((g) => g.cx >= x0 && g.cx <= x1 && g.cy > stdBottom + 2)) {
+          glyphHits++;
+          const d = document.createElement("div");
+          d.style.cssText = `position:absolute;left:${g.left - 2}px;top:${g.top - 1}px;width:${g.w + 4}px;height:${g.h + 2}px;background:rgba(213,184,92,.4);border-radius:3px;box-shadow:inset 0 0 0 1px rgba(176,141,42,.6);pointer-events:none;z-index:5`;
+          host.appendChild(d);
+        }
+      }
+    }
+    emit("glyph_overlay_hits", glyphHits);
+    emit("sample_note", (() => {
+      for (const bar of api.score.tracks[0].staves[0].bars) {
+        const b = bar.voices[0].beats.find((x) => x.notes.length);
+        if (b) { const n = b.notes[0]; return `fret${n.fret}.str${n.string} realValue=${n.realValue}`; }
+      }
+      return "none";
+    })());
+    out("RESULT\n" + log.join("\n") + "\nDONE");
+  } catch (e) {
+    out("ERROR " + (e?.message ?? e) + "\n" + JSON.stringify(e?.diagnostics ?? e?.cause ?? e, null, 1).slice(0, 2000));
+  }
+})();
+</script>
+</body>
+</html>

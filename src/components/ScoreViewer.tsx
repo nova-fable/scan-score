@@ -11,7 +11,7 @@ export type FollowMode = "line" | "onDemand";
 export interface ViewerCallbacks {
   onScoreLoaded?: (score: model.Score, trackInfos: { track: model.Track; name: string }[]) => void;
   onPlayerState?: (playing: boolean) => void;
-  onPosition?: (currentTimeMs: number, endTimeMs: number) => void;
+  onPosition?: (currentTimeMs: number, endTimeMs: number, currentTick: number) => void;
   onFinished?: () => void;
   /// 修正模式:点击音符头(需要 core.includeNoteBounds)
   onNoteMouseDown?: (note: model.Note) => void;
@@ -31,6 +31,8 @@ interface Props {
   followBeat?: model.Beat | null;
   /// 跟随模式下点击谱面重新对齐
   followReanchor?: (beat: model.Beat) => void;
+  /// 小节批注徽标：小节左上角贴小金标（kind: hard 难点/note 备注/target 目标）
+  markedBars?: { barIndex: number; kind: "hard" | "note" | "target"; text: string }[];
   onReady?: (api: AlphaTabApi) => void;
   callbacks?: ViewerCallbacks;
 }
@@ -74,6 +76,7 @@ export default function ScoreViewer({
   follow = "line",
   followBeat = null,
   followReanchor,
+  markedBars = [],
   onReady,
   callbacks,
 }: Props) {
@@ -93,6 +96,16 @@ export default function ScoreViewer({
     width: number;
     height: number;
   } | null>(null);
+  /// 批注徽标的容器坐标
+  const [markBadges, setMarkBadges] = useState<
+    { left: number; top: number; kind: "hard" | "note" | "target"; text: string }[]
+  >([]);
+  /// 六线谱：活动音符的品/弦位置高亮框（noteHeadBounds，容器坐标）
+  const [noteHits, setNoteHits] = useState<
+    { left: number; top: number; width: number; height: number }[]
+  >([]);
+  /// 当前谱是否含弦乐器谱表（决定要不要开 TAB 行与音符高亮）
+  const stringedRef = useRef(false);
 
   // 初始化 api（一次）
   useEffect(() => {
@@ -131,18 +144,94 @@ export default function ScoreViewer({
     scroller.addEventListener("wheel", onWheel, { passive: false });
 
     api.scoreLoaded.on((score) => {
+      // 六线谱曲目（AI 转录的 alphaTex / GP）：弦乐器谱表开启原生 TAB 行渲染。
+      // alphaTex 的 fret.string 记法已经带品弦数据，缺的只是 showTablature 开关；
+      // 五线谱表保留（标准记谱 + TAB 双行，与 Guitar Pro 一致）
+      let stringed = false;
+      let flipped = false;
+      for (const t of score.tracks) {
+        for (const st of t.staves) {
+          if (st.isStringed) {
+            stringed = true;
+            if (!st.showTablature) {
+              st.showTablature = true;
+              flipped = true;
+            }
+          }
+        }
+      }
+      stringedRef.current = stringed;
+      if (flipped) api.render();
       cbRef.current?.onScoreLoaded?.(
         score,
         score.tracks.map((t) => ({ track: t, name: t.name })),
       );
     });
+    // 播放中在 TAB 行的对应品/弦上高亮：activeBeatsChanged 需 includeNoteBounds（已开）。
+    // noteHeadBounds 指向标准谱音头，不是 TAB 行——品数字在 SVG 里是 <text>，
+    // 取「beat x 范围内、位于该 beat 音头下方」的数字/x 文本当作品数字
+    api.activeBeatsChanged.on((args) => {
+      const container = containerRef.current;
+      if (!stringedRef.current || !api.boundsLookup || !container) {
+        setNoteHits([]);
+        return;
+      }
+      const cRect = container.getBoundingClientRect();
+      const texts = Array.from(container.querySelectorAll<SVGTextElement>("svg text"))
+        .map((t) => {
+          const r = t.getBoundingClientRect();
+          // boundsLookup 是容器绝对坐标，getBoundingClientRect 是视口坐标——统一转容器坐标
+          return {
+            cx: r.left + r.width / 2 - cRect.left,
+            cy: r.top + r.height / 2 - cRect.top,
+            left: r.left - cRect.left,
+            top: r.top - cRect.top,
+            w: r.width,
+            h: r.height,
+            s: t.textContent ?? "",
+          };
+        })
+        .filter((g) => /^[\dx]+$/.test(g.s));
+      const hits: { left: number; top: number; width: number; height: number }[] = [];
+      for (const beat of args.activeBeats) {
+        const bb = api.boundsLookup.findBeat(beat);
+        if (!bb?.notes?.length) continue;
+        const x0 = bb.realBounds.x;
+        const x1 = x0 + bb.realBounds.w;
+        // 标准谱音头下缘 ≈ TAB 行上缘（Guitar Pro 布局标准谱在上、TAB 在下）
+        const stdBottom = Math.max(
+          ...bb.notes.filter((nb) => nb.note.isStringed).map((nb) => nb.noteHeadBounds.y + nb.noteHeadBounds.h),
+          -Infinity,
+        );
+        const glyphs = texts.filter(
+          (g) => g.cx >= x0 && g.cx <= x1 && (stdBottom === -Infinity || g.cy > stdBottom + 2),
+        );
+        if (glyphs.length > 0) {
+          for (const g of glyphs) {
+            hits.push({ left: g.left - 2, top: g.top - 1, width: g.w + 4, height: g.h + 2 });
+          }
+        } else {
+          // TAB-only 谱面：noteHeadBounds 本就指品数字，直接用它兜底
+          for (const nb of bb.notes) {
+            if (!nb.note.isStringed) continue;
+            const b = nb.noteHeadBounds;
+            hits.push({ left: b.x - 3, top: b.y - 1, width: b.w + 6, height: b.h + 2 });
+          }
+        }
+      }
+      setNoteHits(hits);
+    });
     api.playerStateChanged.on((args) => {
       cbRef.current?.onPlayerState?.(args.state === synth.PlayerState.Playing);
     });
     api.playerPositionChanged.on((args) => {
-      cbRef.current?.onPosition?.(args.currentTime, args.endTime);
+      cbRef.current?.onPosition?.(args.currentTime, args.endTime, args.currentTick);
     });
     api.playerFinished.on(() => {
+      // alphaTab 在 A-B 循环「回绕」时也会触发 finished —— 那时音乐其实还在继续。
+      // 若把它当成「播完了」：播放按钮退回▶，且依赖 playing 的逻辑（自动速度爬梯等）全失效。
+      // 判据：播放器仍处于 Playing 就不算结束。
+      if (api.playerState === synth.PlayerState.Playing) return;
       cbRef.current?.onFinished?.();
     });
     api.noteMouseDown.on((note) => {
@@ -224,6 +313,29 @@ export default function ScoreViewer({
     return unlisten;
   }, [followBeat]);
 
+  // 批注徽标定位：findMasterBarByIndex 拿渲染后小节框；重绘/标记变化后重算
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api) return;
+    const update = () => {
+      if (markedBars.length === 0 || !api.boundsLookup) {
+        setMarkBadges([]);
+        return;
+      }
+      const out: { left: number; top: number; kind: "hard" | "note" | "target"; text: string }[] = [];
+      for (const m of markedBars) {
+        const b = api.boundsLookup.findMasterBarByIndex(m.barIndex);
+        if (!b) continue;
+        const vb = b.visualBounds;
+        out.push({ left: vb.x + 2, top: vb.y - 14, kind: m.kind, text: m.text });
+      }
+      setMarkBadges(out);
+    };
+    update();
+    const unlisten = api.postRenderFinished.on(update);
+    return unlisten;
+  }, [markedBars]);
+
   // 跟随模式点击重锚定：点谱面任意音符 → 从那里继续对齐
   useEffect(() => {
     if (!followReanchor) return;
@@ -273,6 +385,19 @@ export default function ScoreViewer({
             }}
           />
         )}
+        {markBadges.map((b, i) => (
+          <div
+            key={i}
+            className={`at-mark-badge at-mark-${b.kind}`}
+            style={{ left: b.left, top: Math.max(0, b.top) }}
+            title={b.text}
+          >
+            {b.kind === "hard" ? "▲" : b.kind === "target" ? "◎" : "✎"}
+          </div>
+        ))}
+        {noteHits.map((h, i) => (
+          <div key={`n${i}`} className="at-note-hi" style={h} />
+        ))}
       </div>
     </div>
   );

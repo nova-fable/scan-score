@@ -7,6 +7,7 @@ pub mod model;
 pub mod mxl;
 pub mod omr;
 pub mod pdf;
+pub mod review;
 pub mod tabdetect;
 pub mod vlm;
 
@@ -14,6 +15,51 @@ use std::sync::Arc;
 
 use omr::{AppState, OmrQueue};
 use tauri::Manager;
+
+/// 把随包的 OCR 语言包安装到 Audiveris 期望的用户数据目录（已存在则跳过）。
+/// 任何一步失败都只记日志，不影响应用启动。
+fn install_tessdata(resource_dir: Option<&std::path::PathBuf>) {
+    let Some(res) = resource_dir else {
+        return;
+    };
+    let bundled = [
+        res.join("engine/tessdata"),
+        res.join("resources/engine/tessdata"),
+        res.join("tessdata"),
+    ]
+    .iter()
+    .map(|d| d.join("eng.traineddata"))
+    .find(|p| p.exists())
+    .map(|p| p.to_path_buf());
+    let Some(bundled) = bundled else {
+        log::warn!("未找到随包 tessdata，跳过 OCR 语言包安装");
+        return;
+    };
+    // Audiveris 期望的语言包目录：macOS 在 ~/Library/Application Support，
+    // Windows 在 %APPDATA%（Roaming）；HOME 在 Windows 通常未设置，不能复用 macOS 路径
+    let user_tess = if cfg!(target_os = "macos") {
+        std::env::var("HOME").ok().map(|home| {
+            std::path::PathBuf::from(home)
+                .join("Library/Application Support/AudiverisLtd/audiveris/tessdata")
+        })
+    } else {
+        std::env::var("APPDATA").ok().map(|d| {
+            std::path::PathBuf::from(d).join("AudiverisLtd/audiveris/tessdata")
+        })
+    };
+    let Some(user_tess) = user_tess else {
+        return;
+    };
+    let target = user_tess.join("eng.traineddata");
+    if target.exists() {
+        return;
+    }
+    std::fs::create_dir_all(&user_tess).ok();
+    match std::fs::copy(&bundled, &target) {
+        Ok(_) => log::info!("已安装 OCR 语言包到 {}", target.display()),
+        Err(e) => log::warn!("OCR 语言包安装失败: {e}"),
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -33,39 +79,11 @@ pub fn run() {
 
             let resource_dir = app.path().resource_dir().ok();
 
-            // 引擎 tessdata 首次安装（Audiveris 期望它在用户数据目录）
-            if let Some(res) = &resource_dir {
-                let bundled = [res.join("engine/tessdata"), res.join("resources/engine/tessdata"), res.join("tessdata")]
-                    .iter()
-                    .map(|d| d.join("eng.traineddata"))
-                    .find(|p| p.exists())
-                    .map(|p| p.to_path_buf());
-                let Some(bundled) = bundled else {
-                    return Ok(());
-                };
-                // Audiveris 期望的语言包目录：macOS 在 ~/Library/Application Support，
-                // Windows 在 %APPDATA%（Roaming）；HOME 在 Windows 通常未设置，不能复用 macOS 路径
-                let user_tess = if cfg!(target_os = "macos") {
-                    std::env::var("HOME").ok().map(|home| {
-                        std::path::PathBuf::from(home)
-                            .join("Library/Application Support/AudiverisLtd/audiveris/tessdata")
-                    })
-                } else {
-                    std::env::var("APPDATA").ok().map(|d| {
-                        std::path::PathBuf::from(d).join("AudiverisLtd/audiveris/tessdata")
-                    })
-                };
-                if let (true, Some(user_tess)) = (bundled.exists(), user_tess) {
-                    let target = user_tess.join("eng.traineddata");
-                    if !target.exists() {
-                        std::fs::create_dir_all(&user_tess).ok();
-                        match std::fs::copy(&bundled, &target) {
-                            Ok(_) => log::info!("已安装 OCR 语言包到 {}", target.display()),
-                            Err(e) => log::warn!("OCR 语言包安装失败: {e}"),
-                        }
-                    }
-                }
-            }
+            // 引擎 tessdata 首次安装（Audiveris 期望它在用户数据目录）。
+            // 注意：这一步失败/缺资源都不得提前 return —— 提前返回会跳过下面的
+            // app.manage(state)，导致所有带 state 的命令报 "state not managed"，
+            // 整个应用不可用（缺语言包的安装、以及没拷 engine 资源的 dev 构建都会踩到）
+            install_tessdata(resource_dir.as_ref());
 
             let state = Arc::new(AppState {
                 db: Arc::new(db),
@@ -92,6 +110,7 @@ pub fn run() {
             commands::stop_midi_listener,
             commands::list_folder_scores,
             commands::import_files,
+            commands::batch_update_scores,
             commands::import_clipboard_image,
             commands::set_score_tags,
             commands::export_print_html,
@@ -101,9 +120,14 @@ pub fn run() {
             commands::list_ab_segments,
             commands::save_ab_segment,
             commands::delete_ab_segment,
+            commands::list_marks,
+            commands::set_mark,
+            commands::delete_mark,
+            commands::scores_with_marks,
             commands::add_practice_time,
             commands::list_practice_stats,
             commands::practice_daily,
+            commands::practice_goals,
             commands::practice_tempo,
             commands::list_tempo_stats,
             commands::set_segment_target,
@@ -125,6 +149,8 @@ pub fn run() {
             commands::read_job_log,
             commands::save_alpha_tex,
             commands::save_score_xml,
+            commands::review_omr,
+            commands::score_bar_map,
             commands::pick_backup_target,
             commands::pick_backup_source,
             commands::export_backup,

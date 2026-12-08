@@ -28,6 +28,9 @@ pub struct Score {
     /// 音符纠错编辑已保存过(重新识别会覆盖手改,弹确认时要提示)
     #[serde(default)]
     pub has_edits: bool,
+    /// 导入源文件内容 sha256（去重用；老库条目为 None）
+    #[serde(default)]
+    pub content_hash: Option<String>,
     pub page_count: i64,
     pub error_message: Option<String>,
     pub created_at: String,
@@ -133,10 +136,20 @@ pub struct PracticeState {
     /// 目标速度(BPM,练习爬梯的终点;空 = 未设置)
     #[serde(default)]
     pub target_bpm: Option<i64>,
+    /// 自动速度爬梯：循环每过一遍按 ladder_step(BPM) 提速/回落
+    #[serde(default)]
+    pub ladder_enabled: bool,
+    /// 每遍步进(BPM,默认 +2)
+    #[serde(default = "default_ladder_step")]
+    pub ladder_step: i64,
 }
 
 fn default_metronome_volume() -> f64 {
     1.5
+}
+
+fn default_ladder_step() -> i64 {
+    2
 }
 
 /// A-B 循环段落(命名保存,一键切换)
@@ -151,6 +164,46 @@ pub struct AbSegment {
     /// 该分段的目标速度(BPM;空 = 未设置)
     #[serde(default)]
     pub target_bpm: Option<i64>,
+}
+
+/// 小节标记：难点 / 备注 / 目标（每小节一条，kind 互斥切换）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarMark {
+    pub id: String,
+    pub score_id: String,
+    /// 0-based 小节号
+    pub bar_index: i64,
+    /// "hard" 难点 | "note" 备注 | "target" 目标
+    pub kind: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+/// 练习打卡总览（每日目标 + 连续天数 + 今日推荐）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeGoals {
+    /// 每日目标分钟（settings.practice_goal_min）
+    pub goal_min: i64,
+    /// 今日已练秒数
+    pub today_seconds: i64,
+    /// 连续达标天数（今天还没练满不算断——从今天或昨天往回数）
+    pub streak: i64,
+    /// 「今天该练哪首」推荐（最久没练优先，同久则距目标 BPM 最近者优先）
+    pub suggestions: Vec<PracticeSuggestion>,
+}
+
+/// 练习推荐：结构化理由字段，前端负责文案（推荐不黑盒）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeSuggestion {
+    pub score_id: String,
+    pub title: String,
+    /// 距上次练习的天数；None = 从未练过
+    pub days_since: Option<i64>,
+    /// 距目标 BPM 还差多少（未设目标或已达标 = None）
+    pub gap_bpm: Option<i64>,
 }
 
 /// 练习统计:每曲合计

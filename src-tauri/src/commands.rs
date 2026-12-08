@@ -9,8 +9,9 @@ use tauri_plugin_dialog::DialogExt;
 use crate::db::now;
 use crate::import::{concat_images, natural_cmp};
 use crate::model::{
-    AbSegment, DailyPractice, Job, OmrProgressEvent, Playlist, PlaylistItem, PracticeState,
-    PracticeStatRow, Score, ScoreQuery, Setting, TempoRow, TempoStatRow,
+    AbSegment, BarMark, DailyPractice, Job, OmrProgressEvent, Playlist, PlaylistItem,
+    PracticeGoals, PracticeState, PracticeStatRow, Score, ScoreQuery, Setting, TempoRow,
+    TempoStatRow,
 };
 use crate::omr::{self, AppState};
 use crate::{mxl, pdf};
@@ -45,6 +46,65 @@ fn ensure_inside_data_dir(state: &AppState, path: &Path) -> Result<(), String> {
 pub struct ImportResult {
     pub imported: Vec<Score>,
     pub skipped: Vec<String>,
+    /// 内容哈希命中已有条目、等待用户决定的文件
+    pub duplicates: Vec<ImportDup>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDup {
+    pub path: String,
+    /// 命中的已有条目
+    pub existing: Score,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedImportResult {
+    pub score: Option<Score>,
+    /// 内容哈希命中的已有条目（score 为 None 时看这里）
+    pub duplicate_of: Option<Score>,
+}
+
+/// 文件内容 sha256（流式读，不吃内存）
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("读取文件失败 {e}"))?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件失败 {e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// 老库回填：给 content_hash 为空的条目补哈希（settings 打标只跑一次）
+fn backfill_hashes(db: &crate::db::Db) {
+    match db.get_setting("import_hashes_backfilled") {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("读取回填标记失败: {e}");
+            return;
+        }
+    }
+    let rows = db.scores_missing_hash().unwrap_or_default();
+    for (id, orig) in &rows {
+        if let Some(p) = orig {
+            if let Ok(h) = file_sha256(Path::new(p)) {
+                let _ = db.set_content_hash(id, &h);
+            }
+        }
+    }
+    let _ = db.set_setting("import_hashes_backfilled", "1");
+    if !rows.is_empty() {
+        log::info!("导入去重：已回填 {} 条历史条目的内容哈希", rows.len());
+    }
 }
 
 /// 弹出文件选择对话框。
@@ -119,15 +179,25 @@ pub fn list_folder_scores(folder: String) -> Result<Vec<String>, String> {
 }
 
 /// 合并导入：多张图片谱纵向拼接为一首曲子，一次识别产出连续的 MusicXML。
+/// dup_action "keep" 时忽略去重命中；否则命中返回 duplicate_of。
 #[tauri::command]
-pub async fn import_merged(paths: Vec<String>, state: Ctx<'_>) -> Result<Score, String> {
+pub async fn import_merged(
+    paths: Vec<String>,
+    dup_action: Option<String>,
+    state: Ctx<'_>,
+) -> Result<MergedImportResult, String> {
     let state = Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || import_merged_impl(&state, paths))
+    let dup_action = dup_action.unwrap_or_else(|| "skip".into());
+    tauri::async_runtime::spawn_blocking(move || import_merged_impl(&state, paths, &dup_action))
         .await
         .map_err(err)?
 }
 
-fn import_merged_impl(state: &AppState, paths: Vec<String>) -> Result<Score, String> {
+fn import_merged_impl(
+    state: &AppState,
+    paths: Vec<String>,
+    dup_action: &str,
+) -> Result<MergedImportResult, String> {
     // 只合并图片（PDF 本身已是多页，单独导入）
     let mut page_srcs: Vec<PathBuf> = Vec::new();
     for raw in &paths {
@@ -147,6 +217,27 @@ fn import_merged_impl(state: &AppState, paths: Vec<String>) -> Result<Score, Str
         return Err("合并导入至少需要两张图片".into());
     }
     page_srcs.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+
+    backfill_hashes(&state.db);
+    // 合并谱的内容哈希 = 各源文件哈希按页序串联再哈希（同一组图片重导可去重）
+    let combined: String = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for p in &page_srcs {
+            let fh = file_sha256(p)?;
+            h.update(fh.as_bytes());
+            h.update(b"\n");
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    };
+    if dup_action != "keep" {
+        if let Some(existing) = state.db.find_score_by_hash(&combined).map_err(err)? {
+            return Ok(MergedImportResult {
+                score: None,
+                duplicate_of: Some(existing),
+            });
+        }
+    }
 
     let id = uuid::Uuid::new_v4().to_string();
     let score_dir = state.data_dir.join("scores").join(&id);
@@ -209,11 +300,15 @@ fn import_merged_impl(state: &AppState, paths: Vec<String>) -> Result<Score, Str
         tags: Vec::new(),
         reference_url: None,
         has_edits: false,
+        content_hash: Some(combined),
         created_at: now(),
         updated_at: now(),
     };
     state.db.insert_score(&score).map_err(err)?;
-    Ok(score)
+    Ok(MergedImportResult {
+        score: Some(score),
+        duplicate_of: None,
+    })
 }
 
 fn classify(ext: &str) -> Option<(&'static str, &'static str)> {    // (source_type, 默认乐器)。avif/webp 归一化为 png（导入时经 sips 转码）
@@ -263,7 +358,13 @@ pub async fn import_clipboard_image(state: Ctx<'_>) -> Result<Option<Score>, Str
         std::fs::create_dir_all(&tmp_dir).map_err(err)?;
         let tmp = tmp_dir.join(format!("clipboard-{}.png", uuid::Uuid::new_v4()));
         buf.save(&tmp).map_err(|e| format!("剪贴板图片落盘失败:{e}"))?;
-        let res = import_files_impl(&state, vec![tmp.to_string_lossy().into_owned()]);
+        // 剪贴板是新内容，不去重（仍记录哈希）
+        let res = import_files_impl(
+            &state.db,
+            &state.data_dir,
+            vec![tmp.to_string_lossy().into_owned()],
+            "keep",
+        );
         let _ = std::fs::remove_file(&tmp);
         let imported = res?.imported.into_iter().next();
         Ok(imported)
@@ -396,6 +497,51 @@ pub fn delete_ab_segment(id: String, state: Ctx) -> Result<(), String> {
     state.db.delete_ab_segment(&id).map_err(err)
 }
 
+// ---- 小节标记 ----
+
+const MARK_KINDS: [&str; 3] = ["hard", "note", "target"];
+
+#[tauri::command]
+pub fn list_marks(score_id: String, state: Ctx) -> Result<Vec<BarMark>, String> {
+    state.db.list_marks(&score_id).map_err(err)
+}
+
+#[tauri::command]
+pub fn set_mark(
+    score_id: String,
+    bar_index: i64,
+    kind: String,
+    text: String,
+    state: Ctx,
+) -> Result<BarMark, String> {
+    if !MARK_KINDS.contains(&kind.as_str()) {
+        return Err(format!("未知标记类型 {kind}（应为 hard/note/target）"));
+    }
+    if bar_index < 0 {
+        return Err("小节号不能为负".to_string());
+    }
+    let mark = BarMark {
+        id: uuid::Uuid::new_v4().to_string(),
+        score_id,
+        bar_index,
+        kind,
+        text: text.trim().to_string(),
+        created_at: now(),
+    };
+    state.db.upsert_mark(&mark).map_err(err)?;
+    Ok(mark)
+}
+
+#[tauri::command]
+pub fn delete_mark(id: String, state: Ctx) -> Result<(), String> {
+    state.db.delete_mark(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn scores_with_marks(state: Ctx) -> Result<Vec<String>, String> {
+    state.db.score_ids_with_marks().map_err(err)
+}
+
 // ---- 练习统计 ----
 
 #[tauri::command]
@@ -420,6 +566,12 @@ pub fn list_practice_stats(state: Ctx) -> Result<Vec<PracticeStatRow>, String> {
 #[tauri::command]
 pub fn practice_daily(days: i64, state: Ctx) -> Result<Vec<DailyPractice>, String> {
     state.db.practice_daily(days).map_err(err)
+}
+
+/// 练习打卡总览：每日目标（settings.practice_goal_min，默认 15）+ 今日秒数 + streak + 推荐
+#[tauri::command]
+pub fn practice_goals(state: Ctx) -> Result<PracticeGoals, String> {
+    state.db.practice_goals().map_err(err)
 }
 
 // ---- 速度练习闭环 ----
@@ -472,16 +624,149 @@ pub fn list_playlist_items(playlist_id: String, state: Ctx) -> Result<Vec<Playli
 }
 
 #[tauri::command]
-pub async fn import_files(paths: Vec<String>, state: Ctx<'_>) -> Result<ImportResult, String> {
+pub async fn import_files(
+    paths: Vec<String>,
+    dup_action: Option<String>,
+    state: Ctx<'_>,
+) -> Result<ImportResult, String> {
     let state = Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || import_files_impl(&state, paths))
+    let dup_action = dup_action.unwrap_or_else(|| "skip".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        import_files_impl(&state.db, &state.data_dir, paths, &dup_action)
+    })
         .await
         .map_err(err)?
 }
 
-fn import_files_impl(state: &AppState, paths: Vec<String>) -> Result<ImportResult, String> {
+/// 单文件入库：复制/转码原文件、生成封面、解析 MusicXML 元数据。
+/// 不插库——调用方决定 insert 还是 replace（覆盖导入）。
+fn import_one(
+    data_dir: &Path,
+    src: &Path,
+    ext: &str,
+    id: &str,
+    hash: &str,
+) -> Result<Score, String> {
+    let score_dir = data_dir.join("scores").join(id);
+    std::fs::create_dir_all(&score_dir).map_err(err)?;
+
+    // avif/webp 转成 png 后按 png 处理；其余原样复制
+    let original = if matches!(ext, "avif" | "webp") {
+        let target = score_dir.join("original.png");
+        if !convert_to_png(src, &target) {
+            return Err("avif/webp 转 png 失败".into());
+        }
+        target
+    } else {
+        let p = score_dir.join(format!("original.{ext}"));
+        std::fs::copy(src, &p).map_err(err)?;
+        p
+    };
+
+    let (source_type, default_instrument) = classify(ext).unwrap();
+
+    // PDF/图片：生成封面
+    let mut cover_path = None;
+    let mut page_count = 0i64;
+    if source_type == "pdf" {
+        if let Some(n) = pdf::page_count(&original) {
+            page_count = n;
+        }
+        let cover = data_dir.join("covers").join(format!("{id}.png"));
+        let _ = std::fs::create_dir_all(cover.parent().unwrap());
+        match pdf::render_first_page(&original, &cover) {
+            Ok(()) => cover_path = Some(cover.to_string_lossy().into_owned()),
+            Err(e) => log::warn!("封面生成失败: {e}"),
+        }
+    } else if matches!(source_type, "png" | "jpg") {
+        // 图片源直接用原图做封面
+        cover_path = Some(original.to_string_lossy().into_owned());
+    }
+
+    let mut title = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "未命名".into());
+    let mut composer = None;
+    let mut instrument = default_instrument.to_string();
+    let mut musicxml_path = None;
+    let mut status = "imported";
+
+    if source_type == "musicxml" {
+        match mxl::load_musicxml_text(&original) {
+            Ok(xml_text) => {
+                let xml_file = score_dir.join("score.xml");
+                std::fs::write(&xml_file, &xml_text).map_err(err)?;
+                musicxml_path = Some(xml_file.to_string_lossy().into_owned());
+                if let Ok(meta) = mxl::parse_meta(&xml_text) {
+                    if let Some(t) = meta.title.filter(|t| !t.is_empty()) {
+                        title = t;
+                    }
+                    composer = meta.composer;
+                    if meta.part_count == 1 {
+                        instrument = "piano".to_string();
+                    }
+                }
+                status = "ready";
+            }
+            Err(e) => {
+                log::warn!("MusicXML 解析失败: {e}");
+                status = "failed";
+            }
+        }
+    } else if source_type == "gp" {
+        status = "ready";
+    }
+
+    Ok(Score {
+        id: id.to_string(),
+        title,
+        composer,
+        instrument,
+        source_type: source_type.to_string(),
+        status: status.to_string(),
+        original_path: Some(original.to_string_lossy().into_owned()),
+        musicxml_path,
+        cover_path,
+        pages: Vec::new(),
+        tags: Vec::new(),
+        reference_url: None,
+        has_edits: false,
+        content_hash: Some(hash.to_string()),
+        page_count,
+        error_message: None,
+        created_at: now(),
+        updated_at: now(),
+    })
+}
+
+/// 覆盖导入前的清理：删掉条目目录里的旧原文件/合并页/旧谱文，
+/// 保留 covers/ 与 renders/（会被同名覆盖）
+fn wipe_score_payload(data_dir: &Path, id: &str) {
+    let dir = data_dir.join("scores").join(id);
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("original.") || name == "score.xml" {
+                let _ = std::fs::remove_file(e.path());
+            } else if name == "pages" || name == "renders" {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// dup_action: "skip"(默认) | "keep"(保留两份) | "overwrite"(覆盖已有条目)
+fn import_files_impl(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    paths: Vec<String>,
+    dup_action: &str,
+) -> Result<ImportResult, String> {
+    backfill_hashes(db);
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
+    let mut duplicates = Vec::new();
 
     for raw in paths {
         let src = PathBuf::from(&raw);
@@ -493,107 +778,98 @@ fn import_files_impl(state: &AppState, paths: Vec<String>) -> Result<ImportResul
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let Some((source_type, default_instrument)) = classify(&ext) else {
+        if classify(&ext).is_none() {
             skipped.push(raw);
             continue;
-        };
-
-        let id = uuid::Uuid::new_v4().to_string();
-        let score_dir = state.data_dir.join("scores").join(&id);
-        std::fs::create_dir_all(&score_dir).map_err(err)?;
-
-        // avif/webp 转成 png 后按 png 处理；其余原样复制
-        let original = if matches!(ext.as_str(), "avif" | "webp") {
-            let target = score_dir.join("original.png");
-            if !convert_to_png(&src, &target) {
-                log::warn!("avif/webp 转 png 失败，跳过: {raw}");
+        }
+        let hash = match file_sha256(&src) {
+            Ok(h) => h,
+            Err(e) => {
+                log::warn!("算哈希失败 {raw}: {e}");
                 skipped.push(raw);
                 continue;
             }
-            target
-        } else {
-            let p = score_dir.join(format!("original.{ext}"));
-            std::fs::copy(&src, &p).map_err(err)?;
-            p
         };
 
-        // PDF/图片：生成封面
-        let mut cover_path = None;
-        let mut page_count = 0i64;
-        if source_type == "pdf" {
-            if let Some(n) = pdf::page_count(&original) {
-                page_count = n;
-            }
-            let cover = state.data_dir.join("covers").join(format!("{id}.png"));
-            let _ = std::fs::create_dir_all(cover.parent().unwrap());
-            match pdf::render_first_page(&original, &cover) {
-                Ok(()) => cover_path = Some(cover.to_string_lossy().into_owned()),
-                Err(e) => log::warn!("封面生成失败: {e}"),
-            }
-        } else if matches!(source_type, "png" | "jpg") {
-            // 图片源直接用原图做封面
-            cover_path = Some(original.to_string_lossy().into_owned());
-        }
-
-        let mut title = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名".into());
-        let mut composer = None;
-        let mut instrument = default_instrument.to_string();
-        let mut musicxml_path = None;
-        let mut status = "imported";
-
-        if source_type == "musicxml" {
-            match mxl::load_musicxml_text(&original) {
-                Ok(xml_text) => {
-                    let xml_file = score_dir.join("score.xml");
-                    std::fs::write(&xml_file, &xml_text).map_err(err)?;
-                    musicxml_path = Some(xml_file.to_string_lossy().into_owned());
-                    if let Ok(meta) = mxl::parse_meta(&xml_text) {
-                        if let Some(t) = meta.title.filter(|t| !t.is_empty()) {
-                            title = t;
+        if let Some(existing) = db.find_score_by_hash(&hash).map_err(err)? {
+            match dup_action {
+                "keep" => {} // 照常导入，同一份留两条
+                "overwrite" => {
+                    wipe_score_payload(data_dir, &existing.id);
+                    match import_one(data_dir, &src, &ext, &existing.id, &hash) {
+                        Ok(s) => {
+                            db.replace_score_original(
+                                    &existing.id,
+                                    s.original_path.as_deref().unwrap_or_default(),
+                                    &s.source_type,
+                                    &s.status,
+                                    s.musicxml_path.as_deref(),
+                                    s.cover_path.as_deref(),
+                                    s.page_count,
+                                    &hash,
+                                )
+                                .map_err(err)?;
+                            if let Some(updated) = db.get_score(&existing.id).map_err(err)? {
+                                imported.push(updated);
+                            }
                         }
-                        composer = meta.composer;
-                        if meta.part_count == 1 {
-                            instrument = "piano".to_string();
+                        Err(e) => {
+                            log::warn!("覆盖导入失败 {raw}: {e}");
+                            skipped.push(raw);
                         }
                     }
-                    status = "ready";
+                    continue;
                 }
-                Err(e) => {
-                    log::warn!("MusicXML 解析失败: {e}");
-                    status = "failed";
+                _ => {
+                    duplicates.push(ImportDup {
+                        path: raw,
+                        existing,
+                    });
+                    continue;
                 }
             }
-        } else if source_type == "gp" {
-            status = "ready";
         }
 
-        let score = Score {
-            id: id.clone(),
-            title,
-            composer,
-            instrument,
-            source_type: source_type.to_string(),
-            status: status.to_string(),
-            original_path: Some(original.to_string_lossy().into_owned()),
-            musicxml_path,
-            cover_path,
-            pages: Vec::new(),
-            tags: Vec::new(),
-            reference_url: None,
-            has_edits: false,
-            page_count,
-            error_message: None,
-            created_at: now(),
-            updated_at: now(),
-        };
-        state.db.insert_score(&score).map_err(err)?;
-        imported.push(score);
+        let id = uuid::Uuid::new_v4().to_string();
+        match import_one(data_dir, &src, &ext, &id, &hash) {
+            Ok(score) => {
+                db.insert_score(&score).map_err(err)?;
+                imported.push(score);
+            }
+            Err(e) => {
+                log::warn!("导入失败 {raw}: {e}");
+                skipped.push(raw);
+            }
+        }
     }
 
-    Ok(ImportResult { imported, skipped })
+    Ok(ImportResult {
+        imported,
+        skipped,
+        duplicates,
+    })
+}
+
+/// 批量整理：统一标题（留空不动）/ 改乐器 / 加标签 / 移除标签
+#[tauri::command]
+pub fn batch_update_scores(
+    ids: Vec<String>,
+    title: Option<String>,
+    instrument: Option<String>,
+    add_tags: Option<Vec<String>>,
+    remove_tags: Option<Vec<String>>,
+    state: Ctx,
+) -> Result<(), String> {
+    state
+        .db
+        .batch_update_scores(
+            &ids,
+            title.as_deref(),
+            instrument.as_deref(),
+            &add_tags.unwrap_or_default(),
+            &remove_tags.unwrap_or_default(),
+        )
+        .map_err(err)
 }
 
 // ---------------------------------------------------------------------------
@@ -839,12 +1115,14 @@ pub fn get_app_info(state: Ctx) -> Result<AppInfo, String> {
 #[tauri::command]
 pub async fn pick_save_path(file_name: String, ext: String, app: AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 必须是 save_file（保存面板）：pick_file 会弹出「打开文件」面板，
+        // 用户只能挑一个已存在的文件，没法命名/选保存位置——导出体验直接坏掉
         let path = app
             .dialog()
             .file()
             .set_file_name(&file_name)
             .add_filter(&format!("{ext} 文件"), &[ext.as_str()])
-            .blocking_pick_file();
+            .blocking_save_file();
         Ok(path
             .map(|p| p.into_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
             .filter(|s| !s.is_empty()))
@@ -970,6 +1248,83 @@ pub fn save_score_xml(score_id: String, content: String, state: Ctx) -> Result<S
 }
 
 
+// ---------------------------------------------------------------------------
+// AI 复核（VLM 对照原图审 OMR 结果，产出结构化差异；改谱走前端 score-edit）
+// ---------------------------------------------------------------------------
+
+/// 对一首 OMR 谱跑 VLM 复核。
+/// `score_xml` 由前端传入——必须是用户当前看到的归一化谱文（合并单 part 后那份），
+/// 保证差异里的小节号与前端 score-edit 上下文严格对齐。
+/// 进度经 review://progress 事件推送；复核失败只影响本次调用，不动 score 状态。
+#[tauri::command]
+pub async fn review_omr(
+    score_id: String,
+    score_xml: String,
+    state: Ctx<'_>,
+) -> Result<crate::review::ReviewOutcome, String> {
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let score = state
+            .db
+            .get_score(&score_id)
+            .map_err(err)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if score.status != "ready" {
+            return Err("谱面尚未识别完成，无法复核".to_string());
+        }
+        let app = state.app_handle.clone();
+        let sid = score_id.clone();
+        crate::review::review_score(
+            &state.db,
+            &state.data_dir,
+            &score,
+            &score_xml,
+            move |done, total, message| {
+                let _ = app.emit(
+                    "review://progress",
+                    crate::review::ReviewProgress {
+                        score_id: sid.clone(),
+                        done: done as i64,
+                        total: total as i64,
+                        message: message.to_string(),
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(err)?
+}
+
+/// 原图↔数字谱对照：每个小节在原图上的像素矩形（页面图含在返回值里，
+/// PDF 谱渲染到 scores/<id>/renders/ 持久化）。bar_count 由前端给
+/// 谱面模型的 masterBars.length；0 时回落到谱文摘要数。
+#[tauri::command]
+pub async fn score_bar_map(
+    score_id: String,
+    bar_count: i64,
+    staves: i64,
+    state: Ctx<'_>,
+) -> Result<crate::review::BarMap, String> {
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let score = state
+            .db
+            .get_score(&score_id)
+            .map_err(err)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        crate::review::bar_map(
+            &state.data_dir,
+            &score,
+            bar_count.max(0) as usize,
+            staves.max(0) as usize,
+        )
+    })
+    .await
+    .map_err(err)?
+}
+
 /// 导出曲库备份 zip（用户经对话框选择位置）
 #[tauri::command]
 pub async fn export_backup(target: String, state: Ctx<'_>) -> Result<(), String> {
@@ -997,7 +1352,7 @@ pub async fn pick_backup_target(app: AppHandle) -> Result<Option<String>, String
             .file()
             .set_file_name("scan-score-backup.zip")
             .add_filter("备份文件", &["zip"])
-            .blocking_pick_file()
+            .blocking_save_file()
             .and_then(|f| f.into_path().ok())
             .map(|p| p.to_string_lossy().into_owned()))
     })
@@ -1037,4 +1392,101 @@ pub fn emit_test_progress(state: Ctx) -> Result<(), String> {
             },
         )
         .map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::model::ScoreQuery;
+
+    /// 去重全流程：导入 → 重导命中 → 保留两份 → 覆盖已有
+    #[test]
+    fn import_dedup_flow() {
+        let dir = std::env::temp_dir().join(format!("scanscore-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("library.db")).unwrap();
+
+        // 内容任意的假 png（classify 只看扩展名；导入不解码图片）
+        let src = dir.join("a.png");
+        std::fs::write(&src, b"PNGDATA").unwrap();
+        let p = || vec![src.to_string_lossy().into_owned()];
+
+        let r1 = import_files_impl(&db, &dir, p(), "skip").unwrap();
+        assert_eq!(r1.imported.len(), 1);
+        assert!(r1.duplicates.is_empty());
+        let first_id = r1.imported[0].id.clone();
+        assert_eq!(r1.imported[0].content_hash.as_deref().map(|h| h.len()), Some(64));
+
+        // 同一文件再导 → 进 duplicates 不产生新条目
+        let r2 = import_files_impl(&db, &dir, p(), "skip").unwrap();
+        assert!(r2.imported.is_empty());
+        assert_eq!(r2.duplicates.len(), 1);
+        assert_eq!(r2.duplicates[0].existing.id, first_id);
+
+        // keep → 保留两份
+        let r3 = import_files_impl(&db, &dir, p(), "keep").unwrap();
+        assert_eq!(r3.imported.len(), 1);
+        assert_ne!(r3.imported[0].id, first_id);
+
+        // overwrite → 复用先建的条目 id（内容一样，LIMIT 1 命中最早那条）
+        let r4 = import_files_impl(&db, &dir, p(), "overwrite").unwrap();
+        assert_eq!(r4.imported.len(), 1);
+        assert_eq!(r4.imported[0].id, first_id);
+
+        let all = db.list_scores(&ScoreQuery::default()).unwrap();
+        assert_eq!(all.len(), 2); // 覆盖不产生新行
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 小节标记：存/改/删/按曲筛选 + 重开库仍在（FK 需要真实 score 行）
+    #[test]
+    fn marks_roundtrip_and_persist() {
+        let dir = std::env::temp_dir().join(format!("scanscore-marks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        let src = dir.join("a.png");
+        std::fs::write(&src, b"PNGDATA").unwrap();
+
+        let sid;
+        {
+            let db = Db::open(&db_path).unwrap();
+            let r = import_files_impl(&db, &dir, vec![src.to_string_lossy().into_owned()], "skip").unwrap();
+            sid = r.imported[0].id.clone();
+
+            let m1 = crate::model::BarMark {
+                id: "m1".into(),
+                score_id: sid.clone(),
+                bar_index: 3,
+                kind: "hard".into(),
+                text: "左手难点".into(),
+                created_at: now(),
+            };
+            db.upsert_mark(&m1).unwrap();
+            // 同小节再打 → 覆盖 kind/text 不新增
+            let m1b = crate::model::BarMark { kind: "note".into(), text: "其实还行".into(), ..m1.clone() };
+            db.upsert_mark(&m1b).unwrap();
+            db.upsert_mark(&crate::model::BarMark {
+                id: "m2".into(), score_id: sid.clone(), bar_index: 8,
+                kind: "target".into(), text: String::new(), created_at: now(),
+            }).unwrap();
+
+            let list = db.list_marks(&sid).unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].bar_index, 3);
+            assert_eq!(list[0].kind, "note"); // upsert 覆盖了 hard
+            assert_eq!(list[0].text, "其实还行");
+            assert_eq!(db.score_ids_with_marks().unwrap(), vec![sid.clone()]);
+
+            db.delete_mark("m2").unwrap();
+            assert_eq!(db.list_marks(&sid).unwrap().len(), 1);
+        }
+
+        // 重开库（应用重启等价）：标记还在
+        let db2 = Db::open(&db_path).unwrap();
+        let list = db2.list_marks(&sid).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text, "其实还行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

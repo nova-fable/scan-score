@@ -89,6 +89,10 @@ export interface PracticeState {
   countInEnabled: boolean;
   /// 目标速度（BPM，练习爬梯的终点；null = 未设置）
   targetBpm: number | null;
+  /// 自动速度爬梯：循环每过一遍按步进提速/回落
+  ladderEnabled: boolean;
+  /// 每遍步进（BPM，默认 2）
+  ladderStep: number;
 }
 
 /// A-B 循环段落(命名保存,一键切换)
@@ -100,6 +104,37 @@ export interface AbSegment {
   endTick: number;
   /// 该分段的目标速度（BPM；null = 未设置）
   targetBpm: number | null;
+}
+
+/// 小节标记（难点/备注/目标；每小节一条）
+export interface BarMark {
+  id: string;
+  scoreId: string;
+  /// 0-based 小节号
+  barIndex: number;
+  /// "hard" 难点 | "note" 备注 | "target" 目标
+  kind: "hard" | "note" | "target";
+  text: string;
+  createdAt: string;
+}
+
+/// 练习打卡总览（每日目标 + 连续天数 + 今日推荐）
+export interface PracticeGoals {
+  /// 每日目标分钟
+  goalMin: number;
+  /// 今日已练秒数
+  todaySeconds: number;
+  /// 连续达标天数
+  streak: number;
+  suggestions: PracticeSuggestion[];
+}
+
+/// 练习推荐：daysSince/gapBpm 结构化理由字段（null = 从未练过 / 无差距）
+export interface PracticeSuggestion {
+  scoreId: string;
+  title: string;
+  daysSince: number | null;
+  gapBpm: number | null;
 }
 
 /// 练习统计:每曲合计
@@ -148,6 +183,63 @@ export interface MidiStatusEvent {
   error: string | null;
 }
 
+/// AI 复核：一条 VLM 报告的差异（小节号/谱表/拍点定位 + 修改建议）
+export interface ReviewDiff {
+  /// 全曲绝对小节号（1 起）
+  bar: number;
+  /// 谱表号（1 起）
+  staff: number | null;
+  /// 该谱表内第几个记号（1 起）
+  beat: number | null;
+  /// pitch | duration | to_rest | to_note | delete | other
+  kind: string;
+  detail: string;
+  from: string | null;
+  expected: string | null;
+}
+
+export interface ReviewOutcome {
+  diffs: ReviewDiff[];
+  /// 谱文小节总数
+  bars: number;
+  /// 送审图块数
+  chunks: number;
+  /// 有差异的小节数
+  barsWithDiffs: number;
+  /// 非致命问题
+  warnings: string[];
+}
+
+/// AI 复核进度事件（review://progress）
+export interface ReviewProgressEvent {
+  scoreId: string;
+  done: number;
+  total: number;
+  message: string;
+}
+
+/// 原图↔数字谱对照：一个小节在原图上的像素矩形
+export interface BarRect {
+  bar: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface BarPage {
+  /// read_score_asset 可读的页面图路径（数据目录内）
+  path: string;
+  width: number;
+  height: number;
+  bars: BarRect[];
+}
+
+export interface BarMap {
+  pages: BarPage[];
+  warnings: string[];
+}
+
 /// 歌单
 export interface Playlist {
   id: string;
@@ -162,13 +254,43 @@ export interface PlaylistItem {
   score: Score;
 }
 
+/// 导入结果；duplicates = 内容哈希命中已有条目、待用户决定的文件
+export interface ImportResult {
+  imported: Score[];
+  skipped: string[];
+  duplicates: { path: string; existing: Score }[];
+}
+
 export const api = {
   pickImportFiles: () => invoke<string[]>("pick_import_files"),
   pickImportFolder: () => invoke<string | null>("pick_import_folder"),
   listFolderScores: (folder: string) => invoke<string[]>("list_folder_scores", { folder }),
-  importFiles: (paths: string[]) =>
-    invoke<{ imported: Score[]; skipped: string[] }>("import_files", { paths }),
-  importMerged: (paths: string[]) => invoke<Score>("import_merged", { paths }),
+  /// dupAction: "skip" 默认(命中去重的文件放进 duplicates 不导) | "keep" 保留两份 | "overwrite" 覆盖已有条目
+  importFiles: (paths: string[], dupAction?: "skip" | "keep" | "overwrite") =>
+    invoke<ImportResult>("import_files", { paths, dupAction: dupAction ?? null }),
+  /// 合并导入；命中去重时 score 为 null、duplicateOf 给已有条目，dupAction "keep" 强导
+  importMerged: (paths: string[], dupAction?: "skip" | "keep") =>
+    invoke<{ score: Score | null; duplicateOf: Score | null }>("import_merged", {
+      paths,
+      dupAction: dupAction ?? null,
+    }),
+  /// 批量整理：标题/乐器留空不动，标签做并/减集
+  batchUpdateScores: (
+    ids: string[],
+    fields: {
+      title?: string;
+      instrument?: string;
+      addTags?: string[];
+      removeTags?: string[];
+    },
+  ) =>
+    invoke<void>("batch_update_scores", {
+      ids,
+      title: fields.title ?? null,
+      instrument: fields.instrument ?? null,
+      addTags: fields.addTags ?? null,
+      removeTags: fields.removeTags ?? null,
+    }),
   importClipboardImage: () => invoke<Score | null>("import_clipboard_image"),
   listScores: (query?: ScoreQuery) =>
     invoke<Score[]>("list_scores", { query: query ?? null }),
@@ -205,6 +327,10 @@ export const api = {
     invoke<Score>("save_alpha_tex", { scoreId, content }),
   saveScoreXml: (scoreId: string, content: string) =>
     invoke<Score>("save_score_xml", { scoreId, content }),
+  reviewOmr: (scoreId: string, scoreXml: string) =>
+    invoke<ReviewOutcome>("review_omr", { scoreId, scoreXml }),
+  scoreBarMap: (scoreId: string, barCount: number, staves: number) =>
+    invoke<BarMap>("score_bar_map", { scoreId, barCount, staves }),
   pickBackupTarget: () => invoke<string | null>("pick_backup_target"),
   pickBackupSource: () => invoke<string | null>("pick_backup_source"),
   exportBackup: (target: string) => invoke<void>("export_backup", { target }),
@@ -233,6 +359,11 @@ export const api = {
   save_ab_segment: (scoreId: string, name: string, startTick: number, endTick: number) =>
     invoke<AbSegment>("save_ab_segment", { scoreId, name, startTick, endTick }),
   delete_ab_segment: (id: string) => invoke<void>("delete_ab_segment", { id }),
+  list_marks: (scoreId: string) => invoke<BarMark[]>("list_marks", { scoreId }),
+  set_mark: (scoreId: string, barIndex: number, kind: BarMark["kind"], text: string) =>
+    invoke<BarMark>("set_mark", { scoreId, barIndex, kind, text }),
+  delete_mark: (id: string) => invoke<void>("delete_mark", { id }),
+  scores_with_marks: () => invoke<string[]>("scores_with_marks"),
   add_practice_time: (scoreId: string, seconds: number, bpm?: number, segmentId?: string) =>
     invoke<void>("add_practice_time", {
       scoreId,
@@ -242,6 +373,7 @@ export const api = {
     }),
   list_practice_stats: () => invoke<PracticeStatRow[]>("list_practice_stats"),
   practice_daily: (days: number) => invoke<DailyPractice[]>("practice_daily", { days }),
+  practice_goals: () => invoke<PracticeGoals>("practice_goals"),
   practice_tempo: (scoreId: string, days: number) =>
     invoke<TempoRow[]>("practice_tempo", { scoreId, days }),
   list_tempo_stats: () => invoke<TempoStatRow[]>("list_tempo_stats"),
@@ -268,6 +400,8 @@ export const events = {
     listen<MidiNoteEvent>("midi://note", (ev) => cb(ev.payload)),
   onMidiStatus: (cb: (e: MidiStatusEvent) => void): Promise<UnlistenFn> =>
     listen<MidiStatusEvent>("midi://status", (ev) => cb(ev.payload)),
+  onReviewProgress: (cb: (e: ReviewProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<ReviewProgressEvent>("review://progress", (ev) => cb(ev.payload)),
 };
 
 /// 把曲库内文件读成 Uint8Array（alphaTab 加载用）

@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type TempoRow, type TempoStatRow } from "../lib/tauri";
 import { translate, useLang, useT } from "../lib/i18n";
+import { useUi } from "../stores/ui";
 
 const INSTRUMENT_LABEL: Record<string, string> = {
   piano: "钢琴",
@@ -50,7 +51,10 @@ export default function StatsPage() {
     <div className="h-full overflow-auto p-6">
       <div className="max-w-2xl">
         <h1 className="font-disp text-xl font-black text-bind">{t("练习统计")}</h1>
-        <div className="mt-3 border-t-4 border-double border-gold/45" />
+        <div className="page-accent" />
+
+        {/* 今日打卡：每日目标 + 连续天数 + 该练哪首 */}
+        <GoalCard />
 
         {/* 近 7 天 */}
         <section className="border-b border-hair py-5">
@@ -110,6 +114,129 @@ export default function StatsPage() {
         <TempoLadder />
       </div>
     </div>
+  );
+}
+
+/// 今日打卡：每日目标进度 + 连续天数 streak + 「今天该练哪首」推荐
+function GoalCard() {
+  const t = useT();
+  const openScore = useUi((s) => s.openScore);
+  const queryClient = useQueryClient();
+  const goals = useQuery({ queryKey: ["practiceGoals"], queryFn: () => api.practice_goals() });
+  const [editing, setEditing] = useState(false);
+  const [goalInput, setGoalInput] = useState("");
+  const g = goals.data;
+
+  const saveGoal = async () => {
+    const v = Math.max(0, Math.round(Number(goalInput) || 0));
+    await api.setSetting("practice_goal_min", String(v)).catch(() => {});
+    setEditing(false);
+    queryClient.invalidateQueries({ queryKey: ["practiceGoals"] });
+  };
+
+  return (
+    <section className="border-b border-hair py-5">
+      <div className="flex items-baseline gap-3">
+        <span className="text-sm font-semibold text-bind">{t("今日打卡")}</span>
+        {g && g.streak > 0 && (
+          <span className="rounded-full bg-gold/20 px-2 py-0.5 text-[11px] font-semibold text-ink">
+            {t("连续 {n} 天", { n: String(g.streak) })}
+          </span>
+        )}
+        <span className="flex-1" />
+        {editing ? (
+          <span className="flex items-center gap-1.5 text-xs text-bind/60">
+            {t("每日目标")}
+            <input
+              type="number"
+              min={0}
+              value={goalInput}
+              onChange={(e) => setGoalInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void saveGoal()}
+              aria-label={t("每日目标分钟")}
+              className="w-16 rounded-md border border-hair-strong bg-paper-bright px-1.5 py-0.5 text-xs text-bind outline-none focus:border-ink"
+              autoFocus
+            />
+            {t("分钟")}
+            <button
+              onClick={() => void saveGoal()}
+              className="rounded-md bg-ink px-2 py-0.5 text-[11px] font-semibold text-paper"
+            >
+              {t("保存")}
+            </button>
+          </span>
+        ) : (
+          <button
+            onClick={() => {
+              setGoalInput(String(g?.goalMin ?? 15));
+              setEditing(true);
+            }}
+            className="text-xs text-bind/50 underline decoration-dotted underline-offset-2 hover:text-bind"
+            title={t("点击修改每日目标")}
+          >
+            {t("目标 {n} 分钟/天", { n: String(g?.goalMin ?? 15) })}
+          </button>
+        )}
+      </div>
+
+      {g && (
+        <>
+          {/* 今日进度条 */}
+          <div className="mt-3">
+            <div className="h-2 overflow-hidden rounded-full bg-paper-dim/80">
+              <div
+                className={`h-full rounded-full transition-[width] duration-300 ${
+                  g.todaySeconds >= g.goalMin * 60 ? "bg-gold" : "bg-ink"
+                }`}
+                style={{
+                  width: `${Math.min(100, g.goalMin > 0 ? (g.todaySeconds / (g.goalMin * 60)) * 100 : 100)}%`,
+                }}
+              />
+            </div>
+            <div className="mt-1 text-xs text-bind/60">
+              {g.goalMin > 0
+                ? t("今天已练 {a} / {b} 分钟", {
+                    a: String(Math.floor(g.todaySeconds / 60)),
+                    b: String(g.goalMin),
+                  })
+                : t("今天已练 {a} 分钟", { a: String(Math.floor(g.todaySeconds / 60)) })}
+            </div>
+          </div>
+
+          {/* 推荐：理由直接写出（最久没练 / 距目标 BPM 最近） */}
+          <div className="mt-4">
+            <div className="text-xs font-semibold text-bind/70">{t("今天该练哪首")}</div>
+            {g.suggestions.length === 0 ? (
+              <div className="mt-1.5 text-xs text-bind/50">{t("还没有可弹的曲子")}</div>
+            ) : (
+              <ul className="mt-1.5 space-y-1">
+                {g.suggestions.map((s) => (
+                  <li key={s.scoreId}>
+                    <button
+                      onClick={() => openScore(s.scoreId)}
+                      className="flex w-full items-baseline gap-2 rounded-lg border border-hair bg-paper-dim/40 px-2.5 py-1.5 text-left hover:border-ink/30"
+                    >
+                      <span className="min-w-0 flex-1 truncate text-sm font-semibold text-bind">
+                        {s.title}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-bind/55">
+                        {s.daysSince == null
+                          ? t("还没练过")
+                          : s.daysSince <= 0
+                            ? t("今天练过了")
+                            : t("{n} 天没练了", { n: String(s.daysSince) })}
+                        {s.gapBpm != null &&
+                          ` · ${t("距目标 BPM 还差 {n}", { n: String(s.gapBpm) })}`}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 
