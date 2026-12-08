@@ -51,7 +51,7 @@ export default function StatsPage() {
     <div className="h-full overflow-auto p-6">
       <div className="max-w-2xl">
         <h1 className="font-disp text-xl font-black text-bind">{t("练习统计")}</h1>
-        <div className="mt-3 border-t-4 border-double border-gold/45" />
+        <div className="page-accent" />
 
         {/* 今日打卡：每日目标 + 连续天数 + 该练哪首 */}
         <GoalCard />

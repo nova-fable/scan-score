@@ -262,6 +262,18 @@ button {
   border-bottom: 1px solid var(--line);
 }
 
+/* 页面题名下的烫金短划:书封「双细线」的轻量版。
+   原来是一条 4px 通栏 double 金线,横贯整页像被划了一道,太重；
+   改成题名下方一小段烫金短划,保留意象但不压版面。 */
+.page-accent {
+  margin-top: 0.5rem;
+  width: 2.25rem;
+  height: 3px;
+  border-radius: 9999px;
+  background: var(--color-gold);
+  opacity: 0.7;
+}
+
 /* alphaTab 容器 */
 .at-viewer {
   height: 100%;
