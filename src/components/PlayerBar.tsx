@@ -157,8 +157,20 @@ export default function PlayerBar({
   });
   const lastMetroVolRef = useRef(metroVol > 0 ? metroVol : 50);
   const [countIn, setCountIn] = useState(initialCountIn ?? false);
-  const [volume, setVolume] = useState(initialVolume ?? 100);
-  const lastVolumeRef = useRef(initialVolume ?? 100);
+  // practice_state 里的 volume 是 0-1 比例（masterVolume 的量纲），滑杆是 0-100。
+  // 两者不能直接传：比例 1.0 会被当成 1/100 显示，界面看着几乎静音，实际却是满音量
+  // （播放器那边恢复的是 masterVolume = p.volume）。这里统一折算成 0-100。
+  const initialVolPct = initialVolume != null ? Math.round(initialVolume * 100) : 100;
+  const [volume, setVolume] = useState(initialVolPct);
+  const lastVolumeRef = useRef(initialVolPct);
+  // 练习状态是异步取回的：挂载时拿到的可能只是缓存里的旧值，refetch 回来后要同步回滑杆，
+  // 否则界面显示的音量与实际（以及库里存的）对不上。本地拖动不会触发它（那边不改查询数据）。
+  useEffect(() => {
+    if (initialVolume == null) return;
+    const pct = Math.round(initialVolume * 100);
+    setVolume(pct);
+    if (pct > 0) lastVolumeRef.current = pct;
+  }, [initialVolume]);
   // 移调:仅影响播放声音(谱面不变);打击乐通道(GM ch9)不动,否则鼓组跑调
   const [transpose, setTranspose] = useState(0);
   // 录音自听:麦克风跟录(点 REC 开始,再点停止并保存),悬浮面板回放/删除

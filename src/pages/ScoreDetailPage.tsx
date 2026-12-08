@@ -59,6 +59,25 @@ interface TrackInfo {
   muted: boolean;
 }
 
+/// 把练习状态里的音频相关项落到播放器（音量/速度/节拍器/预备拍）。
+/// 练习状态是异步取回的：scoreLoaded 那一刻拿到的可能只是 React Query 缓存里的旧值，
+/// 之后 refetch 回来要再落一次，否则「界面显示 / 实际听到 / 库里存的」三者对不上
+/// （表现：滑杆显示一个值，实际是满音量）。
+function applyAudioSettings(api: AlphaTabApi, p: PracticeState) {
+  const player = api.player;
+  if (!player) return;
+  try {
+    player.playbackSpeed = p.speed;
+    player.masterVolume = p.volume;
+    // 节拍器/预备拍：alphaTab 用「音量 0 = 关」表达开关
+    const metro = p.metronomeVolume ?? 1.5;
+    player.metronomeVolume = p.metronomeEnabled ? metro : 0;
+    player.countInVolume = p.countInEnabled ? metro : 0;
+  } catch {
+    // 状态恢复失败不阻断播放
+  }
+}
+
 const INSTRUMENT_LABEL: Record<string, string> = {
   piano: "钢琴",
   guitar: "吉他",
@@ -176,6 +195,14 @@ export default function ScoreDetailPage({ scoreId }: { scoreId: string }) {
   // 跨会话恢复的循环状态也要点亮查看器的位置指示
   useEffect(() => {
     if (practice.data) setLoopActive(practice.data.loopEnabled);
+  }, [practice.data]);
+
+  // 练习状态重新取回后（缓存可能是旧值），把音频相关项重新落到播放器上
+  useEffect(() => {
+    const p = practice.data;
+    const a = atApiRef.current;
+    if (!p || !a) return;
+    applyAudioSettings(a, p);
   }, [practice.data]);
 
   type PracticePatch = Partial<Omit<PracticeState, "abStart" | "abEnd">> & {
@@ -1730,8 +1757,7 @@ ${body}
                   const a = atApiRef.current;
                   if (a?.player && p) {
                     try {
-                      a.player.playbackSpeed = p.speed;
-                      a.player.masterVolume = p.volume;
+                      applyAudioSettings(a, p);
                       if (p.layout === "horizontal") {
                         a.settings.display.layoutMode = LayoutMode.Horizontal;
                         a.updateSettings();
