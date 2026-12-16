@@ -36,6 +36,7 @@ import { wavToMp3 } from "../lib/mp3-encode";
 import { useT } from "../lib/i18n";
 import { useUi } from "../stores/ui";
 import { useDialog, useDismissOnEsc } from "../lib/useDialog";
+import { openOriginalWindow } from "../lib/score-window";
 import ScoreViewer, { type FollowMode } from "../components/ScoreViewer";
 import OriginalSyncPanel from "../components/OriginalSyncPanel";
 import PlayerBar from "../components/PlayerBar";
@@ -1624,6 +1625,9 @@ ${body}
             <OriginalMenu
               active={showOriginal}
               onToggle={() => setShowOriginal((v) => !v)}
+              onOpenWindow={() =>
+                openOriginalWindow(scoreId, s?.title ?? "").catch((e) => showToast({ message: String(e) }, 6000))
+              }
               onOpenExternal={() => {
                 if (!originalAssetPath) return;
                 api.openScoreAsset(originalAssetPath).catch((e) => {
@@ -2766,10 +2770,12 @@ function OverflowMenu({
 function OriginalMenu({
   active,
   onToggle,
+  onOpenWindow,
   onOpenExternal,
 }: {
   active: boolean;
   onToggle: () => void;
+  onOpenWindow: () => void;
   onOpenExternal: () => void;
 }) {
   const t = useT();
@@ -2818,12 +2824,23 @@ function OriginalMenu({
               role="menuitem"
               onClick={() => {
                 setOpen(false);
+                onOpenWindow();
+              }}
+              title={t("在独立窗口中打开原稿，可切换亮暗色")}
+              className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim"
+            >
+              {t("新窗口打开")}
+            </button>
+            <button
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
                 onOpenExternal();
               }}
               title={t("用系统默认程序打开扫描件，可自由缩放、翻页、打印")}
               className="block w-full px-3 py-1.5 text-left text-sm text-bind/85 hover:bg-paper-dim"
             >
-              {t("新窗口打开原图")}
+              {t("使用默认程序打开")}
             </button>
           </div>
         </>

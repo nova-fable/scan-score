@@ -367,7 +367,15 @@ const EN: Record<string, string> = {
 
   // ---- 详情补充 ----
   "收起对照": "Hide overlay",
-  "新窗口打开原图": "Open original in new window",
+  "使用默认程序打开": "Open with default app",
+  "新窗口打开": "Open in new window",
+  "在独立窗口中打开原稿，可切换亮暗色": "Open the original in a separate window, switchable light/dark",
+  "原稿": "Original",
+  "原稿读取失败": "Failed to read the original",
+  "曲谱不存在": "Score not found",
+  "没有原稿文件": "No original file",
+  "该格式无法在窗口内预览": "This format cannot be previewed in the window",
+  "加载原稿…": "Loading original…",
   "原图选项": "Original options",
   "日志": "Log",
   "找 Guitar Pro 版本 ↗": "Find Guitar Pro version ↗",

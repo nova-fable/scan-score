@@ -2,6 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
+import OriginalWindowPage from "./pages/OriginalWindowPage";
+import { originalWindowScoreId } from "./lib/score-window";
 import { useLang } from "./lib/i18n";
 import { api } from "./lib/tauri";
 import "./index.css";
@@ -19,10 +21,12 @@ void api.getSettings().then((rows) => {
   if (v === "zh" || v === "en") useLang.getState().setLang(v);
 });
 
+const originalId = originalWindowScoreId();
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
-      <App />
+      {originalId ? <OriginalWindowPage scoreId={originalId} /> : <App />}
     </QueryClientProvider>
   </React.StrictMode>,
 );
